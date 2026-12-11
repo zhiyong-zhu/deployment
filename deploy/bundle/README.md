@@ -9,6 +9,24 @@
 
 两种模式共用的后续步骤：同步项目文件到部署目录 → 生成随机密码 `.env`（600 权限）→ `compose up -d` → 健康等待 → 创建 RabbitMQ 管理账号 → 输出验收报告。脚本幂等：保留 `.env` 与数据卷，重跑即升级。
 
+## Windows 本机（Docker Desktop，仅开发/演示）
+
+`install.cmd` / `install.ps1` 给已经装好 Docker Desktop 的 Windows 开发机用，不安装 Docker Engine，也不安装 Linux 上的运维控制台。生产环境仍用上面的 `install.sh`。
+
+```bat
+cd deploy\bundle
+install.cmd
+install.cmd -AppJar D:\pkg\cict.jar -Frontend D:\pkg\dist.zip -Tag 2.1.2
+```
+
+也可以把 JAR 和前端 zip 拖到 `install.cmd` 上。同目录如果只有一个 `.jar` 和一个 `.zip`，双击时会直接用它们。参数名同时接受 `-AppJar` 和 `--app-jar`。
+
+- 默认目录 `C:\cict-docker`（写不了就落到用户目录）。成功后记在 `%LOCALAPPDATA%\cict-docker\deploy.env`，下次不带 `-TargetDir` 会沿用
+- 重跑保留 `.env` 和 `data\`。换后端时 `-Tag` 必须是新版本号
+- Docker 可用内存低于 12GB 时自动降低 MariaDB / JVM 内存；`-LowMemory` 可强制这样做
+- Hub 拉不动时按响应时间试公共镜像加速，拉下来再打回原始镜像名，不改 Docker Desktop 的引擎配置
+- 80 端口被非 Docker 程序占用时，首次安装改用 8080
+
 ## 单文件便携安装器（在线部署）
 
 `make-portable.sh` 把 deploy/ 全部文件内嵌为一个自解压可执行 `dist/cict-installer.run`（~50KB），部署现场只需携带 **cict-installer.run + JAR + 前端 zip** 三个文件：

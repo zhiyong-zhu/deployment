@@ -17,6 +17,13 @@ cd deploy
 sudo ./bundle/install.sh --online --app-jar <jar> --frontend <zip或目录> --tag <唯一版本号>
 ```
 
+Windows 本机开发（已安装 Docker Desktop，不是生产路径）：双击 `deploy/bundle/install.cmd`，或把后端 JAR 和前端 zip 拖到 `install.cmd` 上。命令行等价于：
+
+```bat
+cd deploy\bundle
+install.cmd -AppJar D:\pkg\cict.jar -Frontend D:\pkg\dist.zip -Tag 2.1.2
+```
+
 也可先生成单文件便携安装器（部署现场只需 `cict-installer.run` + JAR + 前端 zip 三个文件）：
 
 ```bash

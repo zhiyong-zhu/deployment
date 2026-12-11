@@ -28,6 +28,16 @@ sudo ./bundle/install.sh --online --app-jar <jar> --frontend <zip或目录> --ta
 
 自动完成：Docker Engine 安装、日志轮转、目录与随机密码 `.env`、镜像拉取与后端构建、`compose up`、健康等待与验收报告。幂等，重跑即升级（换新 tag）。
 
+## Windows 本机（Docker Desktop，仅开发/演示）
+
+不安装 Docker，也不作为生产路径。本机已安装 Docker Desktop（Linux 容器 / WSL2）时，在 `deploy\bundle` 双击 `install.cmd`，或：
+
+```bat
+install.cmd -AppJar D:\pkg\cict.jar -Frontend D:\pkg\dist.zip -Tag 2.1.2
+```
+
+默认部署到 `C:\cict-docker`。Docker 可用内存低于 12GB 时自动把 MariaDB buffer pool 降到 1G、JVM 降到 `-Xmx1536m`。80 端口被占用时改用 8080。详见 [bundle/README.md](./bundle/README.md)。
+
 ## 离线部署（推荐走一键包）
 
 在联网机器上执行：

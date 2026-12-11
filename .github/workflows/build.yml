@@ -23,6 +23,16 @@ jobs:
           for f in deploy/bundle/*.sh installer/*.sh; do
             echo "checking $f"; bash -n "$f"
           done
+      - name: PowerShell 语法
+        shell: pwsh
+        run: |
+          $errs = $null
+          $tokens = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile("deploy/bundle/install.ps1", [ref]$tokens, [ref]$errs)
+          if ($null -ne $errs -and $errs.Count -gt 0) {
+            $errs | ForEach-Object { Write-Host $_ }
+            exit 1
+          }
       - name: Python 语法
         run: python3 -m py_compile deploy/gui/deploy-gui.py
       - name: ShellCheck（建议级，不阻断）

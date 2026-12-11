@@ -21,7 +21,8 @@ CONSOLE_VERSION="${CICT_CONSOLE_VERSION:-$(git -C "$DEPLOY_DIR" describe --tags 
 printf '%s\n' "$CONSOLE_VERSION" > "$DEPLOY_DIR/gui/VERSION"
 
 tar -czf "$STAGE/payload.tar.gz" -C "$DEPLOY_DIR" \
-  --exclude='bundle/dist' --exclude='__pycache__' --exclude='.DS_Store' .
+  --exclude='bundle/dist' --exclude='bundle/install.ps1' --exclude='bundle/install.cmd' \
+  --exclude='__pycache__' --exclude='.DS_Store' .
 
 rm -f "$DEPLOY_DIR/gui/VERSION"
 

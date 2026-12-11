@@ -83,7 +83,7 @@ Docker 主机不限于虚拟机：**实体 Ubuntu 服务器、云主机与虚拟
 ### 1.5 不采用的 Windows 部署方式
 
 - **Windows 原生安装 + Docker 补 Redis**：Redis 没有官方 Windows 版本（微软移植停留在 3.x，社区 fork 停留在 5.0.14）；Nginx 官方 Windows 版只有一个 worker 进程，上游定位为评估用途；Docker Desktop 不支持 Windows Server，混合方案无法覆盖服务器场景。
-- **Windows + Docker Desktop**：面向开发环境，存在商用授权、WSL2 数据落盘（VHDX 绑定用户会话）、开机自启等运维问题，不作为生产路径（早期版本文档中的 Windows Docker Desktop 章节已移除）。开发/演示一律使用第 2 章的虚拟机方案。
+- **Windows + Docker Desktop**：面向开发环境，存在商用授权、WSL2 数据落盘（VHDX 绑定用户会话）、开机自启等运维问题，不作为生产路径（早期版本文档中的 Windows Docker Desktop 章节已移除）。生产与正式演示使用第 2 章的虚拟机方案。本机临时开发可运行 `deploy/bundle/install.cmd`（见 `deploy/README.md`），只适用于已经装好的 Docker Desktop，不替代生产部署。
 
 ---
 
