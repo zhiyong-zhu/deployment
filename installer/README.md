@@ -25,7 +25,7 @@ ssh -L 8787:127.0.0.1:8787 <用户>@<Ubuntu-IP>
 - RustFS 1.0.0-rc.2
 - CICT JAR 和前端静态文件
 
-安装器要求在线访问软件源和 GitHub Release。离线安装包尚未接入此版本。
+图形安装器要求在线访问软件源和 GitHub Release。离线直装不走这套二进制，使用 [offline/README.md](./offline/README.md) 里的 `build-offline.sh` 与 `install-offline.sh`。缺 JAR 或前端时，离线部署脚本仍会先装完运行环境。
 
 ## 交付包安装
 
@@ -61,7 +61,7 @@ sudo ./uninstall.sh
 
 ## 当前边界
 
-- 只支持 Ubuntu 24.04 amd64 在线安装。
+- 图形安装器只支持 Ubuntu 24.04 amd64 在线安装。离线直装见 [offline/README.md](./offline/README.md)。
 - 不自动启用 UFW，避免锁死非标准 SSH 端口；安装完成后按网络策略手工配置防火墙。
 - 不自动配置 HTTPS 证书。
 - MariaDB 和 RustFS 的数据不会在失败时自动回滚；失败时保留安装报告，便于修复后重试。

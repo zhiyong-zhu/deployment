@@ -2,6 +2,7 @@
 __pycache__/
 *.py[cod]
 installer/dist/
+installer/offline/dist/
 installer/build/
 installer/*.spec
 installer/.venv/

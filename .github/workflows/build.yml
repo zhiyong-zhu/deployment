@@ -8,7 +8,7 @@ on:
     branches: [main]
     tags: ['v*']
   pull_request:
-    paths: ['deploy/**', '.github/workflows/build.yml']
+    paths: ['deploy/**', 'installer/**', '.github/workflows/build.yml']
   workflow_dispatch:
 
 jobs:
@@ -20,9 +20,10 @@ jobs:
       - name: Shell 语法（bash -n）
         run: |
           shopt -s nullglob
-          for f in deploy/bundle/*.sh installer/*.sh; do
+          for f in deploy/bundle/*.sh installer/*.sh installer/offline/*.sh; do
             echo "checking $f"; bash -n "$f"
           done
+          bash installer/offline/build-offline.sh --help | head -1 | grep -q "用法"
       - name: PowerShell 语法
         shell: pwsh
         run: |
@@ -37,8 +38,9 @@ jobs:
         run: python3 -m py_compile deploy/gui/deploy-gui.py
       - name: ShellCheck（建议级，不阻断）
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck >/dev/null
-          shellcheck deploy/bundle/*.sh || echo '::warning::ShellCheck 存在告警，详见上方输出'
+          sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck unzip >/dev/null
+          shellcheck deploy/bundle/*.sh installer/offline/*.sh || echo '::warning::ShellCheck 存在告警，详见上方输出'
+          bash installer/offline/install-offline.sh --self-test
 
   validate:
     name: Compose 与 GUI 校验
