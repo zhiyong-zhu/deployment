@@ -61,6 +61,9 @@ function Show-Usage {
     '  -Tag VERSION       镜像版本号，带 -AppJar 时必须；每次发后端换新值，例如 2.1.2'
     '  -TargetDir DIR     部署目录。默认 C:\cict-docker；写不了则用用户目录。'
     '                     成功过后会记住路径，下次不带本参数就沿用'
+    '  -ComposeProfiles LIST  本机组件，逗号分隔：mariadb,rustfs,rabbitmq,app。'
+    '                     写入 .env 的 COMPOSE_PROFILES。不传则沿用已有 .env，仍没有则四个全开。'
+    '                     不含 app 时不要求 JAR 和前端'
     '  -ForceEnv          丢掉现有 .env，重新生成随机密码（旧数据卷里的密码不会变）'
     '  -LowMemory         强制把 MariaDB buffer pool 降到 1G、JVM 降到 -Xmx1536m'
     '                     Docker 可用内存不到 12GB 时会自动这样做'
@@ -94,6 +97,50 @@ function Test-UserInteractive {
 
 function Get-StatePath {
   return (Join-Path $env:LOCALAPPDATA 'cict-docker\deploy.env')
+}
+
+$script:ActiveProfiles = @('mariadb', 'rustfs', 'rabbitmq', 'app')
+$script:ProfilesExplicit = $false
+
+function Test-Profile([string]$Name) {
+  return @($script:ActiveProfiles) -contains $Name
+}
+
+function Resolve-Profiles([string]$Explicit, [string]$EnvFile) {
+  $raw = ''
+  if ($Explicit) {
+    $raw = $Explicit
+  } elseif ($EnvFile -and (Test-Path -LiteralPath $EnvFile)) {
+    $raw = Get-EnvValue $EnvFile 'COMPOSE_PROFILES'
+  }
+  if (-not $raw) { $raw = 'mariadb,rustfs,rabbitmq,app' }
+  $allowed = @('mariadb', 'rustfs', 'rabbitmq', 'app')
+  $parts = New-Object 'System.Collections.Generic.List[string]'
+  foreach ($item in $raw.Split(',')) {
+    $name = $item.Trim()
+    if (-not $name) { continue }
+    if ($allowed -notcontains $name) {
+      Die "未知组件: $name（可选 mariadb,rustfs,rabbitmq,app）"
+    }
+    if (-not $parts.Contains($name)) { [void]$parts.Add($name) }
+  }
+  if ($parts.Count -eq 0) { Die "COMPOSE_PROFILES 不能为空" }
+  $script:ActiveProfiles = @($parts)
+}
+
+function Set-RustfsUpstream([string]$ConfPath, [string]$EnvFile) {
+  if (-not (Test-Path -LiteralPath $ConfPath)) { return }
+  $upstream = Get-EnvValue $EnvFile 'CICT_RUSTFS_UPSTREAM'
+  if (-not $upstream) { $upstream = 'http://rustfs:9000' }
+  if ($upstream -notmatch '^https?://\S+$') {
+    Die "CICT_RUSTFS_UPSTREAM 必须以 http:// 或 https:// 开头: $upstream"
+  }
+  $text = [System.IO.File]::ReadAllText($ConfPath)
+  $text = $text.Replace('__CICT_RUSTFS_UPSTREAM__', $upstream)
+  $pattern = '(?m)^(\s*set\s+\$rustfs_s3\s+)\S+;'
+  $text = [regex]::Replace($text, $pattern, { param($m) $m.Groups[1].Value + $upstream + ';' }, 1)
+  Write-LfText $ConfPath $text
+  Log "Nginx /pike/ 上游: $upstream"
 }
 
 function Get-EnvValue([string]$Path, [string]$Key) {
@@ -812,6 +859,7 @@ $Frontend = ''
 $Tag = ''
 $TargetDirArg = ''
 $ForceEnv = $false
+$ComposeProfiles = ''
 $LowMemory = $false
 $NoBrowser = $false
 $RegistryMirror = New-Object 'System.Collections.Generic.List[string]'
@@ -844,6 +892,10 @@ while ($i -lt $rawArgs.Count) {
     $i += 2
   } elseif ($a -in @('-RegistryMirror', '--registry-mirror', '-registry-mirror')) {
     [void]$RegistryMirror.Add((Read-ArgValue $rawArgs $i $a))
+    $i += 2
+  } elseif ($a -in @('-ComposeProfiles', '--profiles', '--compose-profiles')) {
+    $ComposeProfiles = Read-ArgValue $rawArgs $i $a
+    $script:ProfilesExplicit = $true
     $i += 2
   } elseif ($a -in @('-ForceEnv', '--force-env')) {
     $ForceEnv = $true
@@ -923,8 +975,16 @@ if ($script:PreferredDenied) {
 
 $existingJar = Test-Path -LiteralPath (Join-Path $TargetDir 'cict\app.jar')
 $existingHtml = Test-Path -LiteralPath (Join-Path $TargetDir 'nginx\html\index.html')
+Resolve-Profiles $ComposeProfiles (Join-Path $TargetDir '.env')
+$DeployApp = Test-Profile 'app'
+Log ("本机组件: " + ($script:ActiveProfiles -join ','))
+if (-not $DeployApp) {
+  if ($AppJar -or $Frontend) { Log "本机不含 app，不部署后端和前端" }
+  $AppJar = ''
+  $Frontend = ''
+}
 
-if (-not $AppJar) {
+if ($DeployApp -and -not $AppJar) {
   $jars = Find-Candidates '*.jar'
   if ($jars.Count -eq 1) {
     $AppJar = $jars[0].FullName
@@ -939,7 +999,7 @@ if ($AppJar) {
   if (-not (Test-JarFile $AppJar)) { Die "文件不是 JAR: $AppJar" }
 }
 
-if (-not $Frontend) {
+if ($DeployApp -and -not $Frontend) {
   $zips = Find-Candidates '*.zip'
   if ($zips.Count -eq 1) {
     $Frontend = $zips[0].FullName
@@ -953,7 +1013,14 @@ if ($Frontend) {
   if (-not (Test-Path -LiteralPath $Frontend)) { Die "前端产物不存在: $Frontend" }
 }
 
-if ($AppJar) {
+if (-not $DeployApp) {
+  if (-not (Test-ValidTag $Tag)) {
+    $Tag = Get-EnvValue (Join-Path $TargetDir '.env') 'CICT_IMAGE_TAG'
+    if ($Tag -like '*__*') { $Tag = '' }
+  }
+  if (-not (Test-ValidTag $Tag)) { $Tag = 'unused' }
+  Log "未部署后端，版本标签 $Tag 只写入 .env"
+} elseif ($AppJar) {
   if (-not $Tag) { $Tag = Get-TagFromJar $AppJar }
   if (-not $Tag -and (Test-UserInteractive)) { $Tag = Read-TagInteractive }
   if (-not (Test-ValidTag $Tag)) {
@@ -970,19 +1037,23 @@ if ($AppJar) {
   }
 }
 
-if ($AppJar) {
-  Log "后端 JAR: $AppJar"
-} elseif ($existingJar) {
-  Log "后端 JAR: 沿用 $TargetDir\cict\app.jar"
+if (-not $DeployApp) {
+  Log "后端与前端: 本机未启用"
 } else {
-  Log "后端 JAR: 无（本次只装依赖环境）"
-}
-if ($Frontend) {
-  Log "前端: $Frontend"
-} elseif ($existingHtml) {
-  Log "前端: 沿用 $TargetDir\nginx\html"
-} else {
-  Log "前端: 无（可稍后用 -Frontend 补）"
+  if ($AppJar) {
+    Log "后端 JAR: $AppJar"
+  } elseif ($existingJar) {
+    Log "后端 JAR: 沿用 $TargetDir\cict\app.jar"
+  } else {
+    Log "后端 JAR: 无（本次只装依赖环境）"
+  }
+  if ($Frontend) {
+    Log "前端: $Frontend"
+  } elseif ($existingHtml) {
+    Log "前端: 沿用 $TargetDir\nginx\html"
+  } else {
+    Log "前端: 无（可稍后用 -Frontend 补）"
+  }
 }
 Log "版本标签: $Tag"
 
@@ -1039,7 +1110,7 @@ Install-TextFile (Join-Path $SourceRoot 'cict\application.properties') (Join-Pat
 Install-TextFile (Join-Path $SourceRoot 'nginx\nginx.conf') (Join-Path $TargetDir 'nginx\nginx.conf')
 Install-TextFile (Join-Path $SourceRoot 'nginx\conf.d\cict.conf') (Join-Path $TargetDir 'nginx\conf.d\cict.conf')
 Install-TextFile (Join-Path $SourceRoot 'mariadb\server.cnf') (Join-Path $TargetDir 'mariadb\server.cnf')
-if ($script:LowMemoryProfile) {
+if ($script:LowMemoryProfile -and (Test-Profile 'mariadb')) {
   Set-LowMemoryCnf (Join-Path $TargetDir 'mariadb\server.cnf')
 }
 
@@ -1104,13 +1175,24 @@ if ($fresh) {
   }
   $lines = New-Object 'System.Collections.Generic.List[string]'
   foreach ($line in [System.IO.File]::ReadAllLines($examplePath)) {
+    if ($line -match '^COMPOSE_PROFILES=') {
+      $line = 'COMPOSE_PROFILES=' + ($script:ActiveProfiles -join ',')
+    }
     [void]$lines.Add((Expand-EnvLine $line $Tag))
   }
   Write-LfLines $script:EnvPath $lines.ToArray()
   Log "密码只写在 $($script:EnvPath) ，请自行备份。安装报告里不包含密码"
 } else {
-  Log "保留现有 .env，同步镜像版本为 $Tag"
-  Update-EnvLine $script:EnvPath 'CICT_IMAGE_TAG' $Tag
+  if ($DeployApp) {
+    Log "保留现有 .env，同步镜像版本为 $Tag"
+    Update-EnvLine $script:EnvPath 'CICT_IMAGE_TAG' $Tag
+  } else {
+    Log "保留现有 .env（本机不含 app，不改镜像版本标签）"
+  }
+  if ($script:ProfilesExplicit) {
+    Update-EnvLine $script:EnvPath 'COMPOSE_PROFILES' ($script:ActiveProfiles -join ',')
+    Log ("已按 -ComposeProfiles 写入 COMPOSE_PROFILES=" + ($script:ActiveProfiles -join ','))
+  }
   $have = @{}
   foreach ($line in [System.IO.File]::ReadAllLines($script:EnvPath)) {
     if ($line -match '^([A-Za-z_][A-Za-z0-9_]*)=') { $have[$Matches[1]] = $true }
@@ -1150,33 +1232,49 @@ $rustfsPort = Ensure-Port $script:EnvPath 'RUSTFS_PORT' 9000 @(19000, 29000) $fr
 $rustfsConsole = Ensure-Port $script:EnvPath 'RUSTFS_CONSOLE_PORT' 9001 @(19001, 29001) $fresh
 $rabbitPort = Ensure-Port $script:EnvPath 'RABBITMQ_MGMT_PORT' 15672 @(25672, 35672) $fresh
 
-if ($fresh) {
+$s3Public = Get-EnvValue $script:EnvPath 'CICT_PUBLIC_S3_ENDPOINT'
+if ($s3Public) {
+  Log "保留已填写的 CICT_PUBLIC_S3_ENDPOINT"
+} elseif ($fresh -and $DeployApp -and (Test-Profile 'rustfs')) {
   $origin = if ($nginxPort -eq 80) { 'http://127.0.0.1' } else { "http://127.0.0.1:$nginxPort" }
   Update-EnvLine $script:EnvPath 'CICT_PUBLIC_S3_ENDPOINT' $origin
   Log "浏览器直传地址设为 $origin（经 nginx 的 /pike/ 转发）。若改用局域网 IP 打开页面，请把 CICT_PUBLIC_S3_ENDPOINT 改成同一个地址"
 }
 Protect-EnvFile $script:EnvPath
+Set-RustfsUpstream (Join-Path $TargetDir 'nginx\conf.d\cict.conf') $script:EnvPath
 
 # ===== 4. 拉镜像、构建、启动 =====
 $plan = Get-MirrorPlan $RegistryMirror
-$images = Get-ImageList (Join-Path $TargetDir 'docker-compose.yml') (Join-Path $TargetDir 'cict\Dockerfile')
 $backendImage = "cict/backend:$Tag"
 $haveBackend = $false
-if ($AppJar) {
+if (-not $DeployApp) {
+  $haveBackend = $false
+} elseif ($AppJar) {
   $haveBackend = $true
 } elseif ((Test-Path -LiteralPath (Join-Path $TargetDir 'cict\app.jar')) -and (Test-LocalImage $backendImage)) {
   $haveBackend = $true
 } elseif (Test-Path -LiteralPath (Join-Path $TargetDir 'cict\app.jar')) {
   Log "有 app.jar 但无镜像 $backendImage，本次只拉起依赖服务；补后端请带 -AppJar -Tag 重跑"
 } else {
-  Log "未提供后端 JAR，本次只安装依赖服务（MariaDB/Redis/RabbitMQ/RustFS）"
+  Log "未提供后端 JAR，本次不启动后端和 Nginx"
 }
+$images = @(Get-ImageList (Join-Path $TargetDir 'docker-compose.yml') (Join-Path $TargetDir 'cict\Dockerfile') | Where-Object {
+  $img = [string]$_
+  if ($img -like 'cict/backend*') { return $false }
+  if ($img -like 'mariadb:*') { return (Test-Profile 'mariadb') }
+  if ($img -like 'rabbitmq:*') { return (Test-Profile 'rabbitmq') }
+  if ($img -like 'rustfs/*' -or $img -like 'rustfs:*') { return (Test-Profile 'rustfs') }
+  if ($img -like 'redis:*') { return $DeployApp }
+  if ($img -like 'nginx:*' -or $img -like 'eclipse-temurin:*') { return ($DeployApp -and $haveBackend) }
+  return $true
+})
 $names = New-Object 'System.Collections.Generic.List[string]'
-foreach ($n in @('cict-mariadb', 'cict-redis', 'cict-rabbitmq', 'cict-rustfs')) { [void]$names.Add($n) }
-if ($haveBackend) {
-  [void]$names.Add('cict-app')
-  [void]$names.Add('cict-nginx')
-}
+$healthNames = New-Object 'System.Collections.Generic.List[string]'
+if (Test-Profile 'mariadb') { [void]$names.Add('cict-mariadb'); [void]$healthNames.Add('cict-mariadb') }
+if (Test-Profile 'rabbitmq') { [void]$names.Add('cict-rabbitmq'); [void]$healthNames.Add('cict-rabbitmq') }
+if (Test-Profile 'rustfs') { [void]$names.Add('cict-rustfs') }
+if ($DeployApp) { [void]$names.Add('cict-redis'); [void]$healthNames.Add('cict-redis') }
+if ($DeployApp -and $haveBackend) { [void]$names.Add('cict-app'); [void]$names.Add('cict-nginx') }
 
 Push-Location -LiteralPath $TargetDir
 try {
@@ -1187,7 +1285,9 @@ try {
     if ($img -like 'cict/backend:*') { continue }
     Pull-WithFallback $img $plan.Mirrors ([bool]$plan.HubOk)
   }
-  Invoke-ComposeChecked @('run', '--rm', '--no-deps', 'nginx', 'nginx', '-t') 'Nginx 配置语法检查失败'
+  if ($DeployApp -and $haveBackend) {
+    Invoke-ComposeChecked @('run', '--rm', '--no-deps', 'nginx', 'nginx', '-t') 'Nginx 配置语法检查失败'
+  }
   if ($AppJar) {
     $baseFrom = ''
     foreach ($line in [System.IO.File]::ReadAllLines((Join-Path $TargetDir 'cict\Dockerfile'))) {
@@ -1200,13 +1300,16 @@ try {
     Log "未更换 JAR，沿用镜像 $backendImage"
   }
 
-  if ($haveBackend) {
-    Log "启动全部服务 ..."
-    Invoke-ComposeChecked @('up', '-d') 'docker compose up 失败。常见原因是端口被占用，或 Docker Desktop 内存不够'
+  $start = New-Object 'System.Collections.Generic.List[string]'
+  if (Test-Profile 'mariadb') { [void]$start.Add('mariadb') }
+  if (Test-Profile 'rabbitmq') { [void]$start.Add('rabbitmq') }
+  if (Test-Profile 'rustfs') { [void]$start.Add('rustfs') }
+  if ($DeployApp) { [void]$start.Add('redis') }
+  if ($DeployApp -and $haveBackend) { [void]$start.Add('cict'); [void]$start.Add('nginx') }
+  Log ("启动本机服务: " + ($start -join ' '))
+  Invoke-ComposeChecked (@('up', '-d') + $start.ToArray()) 'docker compose up 失败。常见原因是端口被占用，或 Docker Desktop 内存不够'
+  if ($DeployApp -and $haveBackend) {
     Invoke-ComposeChecked @('up', '-d', '--force-recreate', 'nginx') '重建 nginx 失败'
-  } else {
-    Log "启动依赖服务（mariadb redis rabbitmq rustfs）..."
-    Invoke-ComposeChecked @('up', '-d', 'mariadb', 'redis', 'rabbitmq', 'rustfs') '启动依赖服务失败。常见原因是端口被占用，或 Docker Desktop 内存不够'
   }
 
   Log "等待服务就绪（最多 5 分钟）..."
@@ -1225,11 +1328,11 @@ try {
       }
     }
     if ($failFast) { break }
-    foreach ($name in @('cict-mariadb', 'cict-redis', 'cict-rabbitmq')) {
+    foreach ($name in $healthNames) {
       $health = Get-Inspect $name '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}'
       if ($health -ne 'healthy') { $ok = $false }
     }
-    if ($haveBackend -and $ok -and -not (Test-AppPort)) { $ok = $false }
+    if ($DeployApp -and $haveBackend -and $ok -and -not (Test-AppPort)) { $ok = $false }
     if ($ok) { $ready = $true; break }
     if ($n % 3 -eq 0) { Log "仍在等待服务就绪（已等待 $($n * 5) 秒）..." }
     Start-Sleep -Seconds 5
@@ -1249,58 +1352,64 @@ try {
     Die "部分服务未在 5 分钟内就绪，详见上方日志"
   }
 
-  $sql = 'mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -N -B -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE()" cict'
-  $prev = $ErrorActionPreference
-  $ErrorActionPreference = 'Continue'
-  $rawCount = & docker compose exec -T mariadb sh -c $sql 2>$null
-  $ErrorActionPreference = $prev
-  # 查询失败时原生命令没有标准输出，$rawCount 为 $null。不能对它调用 Trim，否则安装在服务已就绪后退出。
-  $tableCount = ''
-  if ($null -ne $rawCount) {
-    $lastLine = @($rawCount) | Where-Object { $_ -is [string] -and $_.Trim() -ne '' } | Select-Object -Last 1
-    if ($lastLine) { $tableCount = $lastLine.Trim() }
-  }
-  if ($tableCount -eq '0') {
-    Log "提示: cict 库当前是空的。应用第一次成功启动时会用 Liquibase 建表。若一直报某张表不存在，优先看 cict-app 日志，不要对 data\mariadb 做手工改权限"
-  }
-
-  Log "配置 RabbitMQ 管理账号 ..."
-  $rabbitSh = 'rabbitmqctl set_user_tags "$RABBITMQ_DEFAULT_USER" && if ! rabbitmqctl list_users --silent | awk "{print \$1}" | grep -qx cict_admin; then rabbitmqctl add_user cict_admin "$RABBITMQ_ADMIN_PASSWORD"; fi && rabbitmqctl set_user_tags cict_admin administrator && rabbitmqctl set_permissions -p / cict_admin ".*" ".*" ".*"'
-  $adminOk = $false
-  for ($n = 1; $n -le 6; $n++) {
+  if (Test-Profile 'mariadb') {
+    $sql = 'mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -N -B -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE()" cict'
     $prev = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
-    & docker compose exec -T rabbitmq sh -c $rabbitSh
-    $adminOk = ($LASTEXITCODE -eq 0)
+    $rawCount = & docker compose exec -T mariadb sh -c $sql 2>$null
     $ErrorActionPreference = $prev
-    if ($adminOk) { break }
-    Start-Sleep -Seconds 10
-  }
-  if ($adminOk) {
-    Log "RabbitMQ 管理账号 cict_admin 已就绪"
-  } else {
-    Log "警告: RabbitMQ 管理账号没能创建完成。服务起来后可按部署指南在 rabbitmq 容器里手工执行"
+    # 查询失败时原生命令没有标准输出，$rawCount 为 $null。不能对它调用 Trim，否则安装在服务已就绪后退出。
+    $tableCount = ''
+    if ($null -ne $rawCount) {
+      $lastLine = @($rawCount) | Where-Object { $_ -is [string] -and $_.Trim() -ne '' } | Select-Object -Last 1
+      if ($lastLine) { $tableCount = $lastLine.Trim() }
+    }
+    if ($tableCount -eq '0') {
+      Log "提示: cict 库当前是空的。应用第一次成功启动时会用 Liquibase 建表。若一直报某张表不存在，优先看 cict-app 日志，不要对 data\mariadb 做手工改权限"
+    }
   }
 
-  Log "创建 RustFS 存储桶 pike ..."
-  $ak = Get-EnvValue $script:EnvPath 'RUSTFS_ACCESS_KEY'
-  $sk = Get-EnvValue $script:EnvPath 'RUSTFS_SECRET_KEY'
-  $bucketCode = 0
-  for ($n = 1; $n -le 12; $n++) {
-    try {
-      $bucketCode = Invoke-S3CreateBucket "http://127.0.0.1:${rustfsPort}/pike" $ak $sk
-    } catch {
-      $bucketCode = 0
+  if (Test-Profile 'rabbitmq') {
+    Log "配置 RabbitMQ 管理账号 ..."
+    $rabbitSh = 'rabbitmqctl set_user_tags "$RABBITMQ_DEFAULT_USER" && if ! rabbitmqctl list_users --silent | awk "{print \$1}" | grep -qx cict_admin; then rabbitmqctl add_user cict_admin "$RABBITMQ_ADMIN_PASSWORD"; fi && rabbitmqctl set_user_tags cict_admin administrator && rabbitmqctl set_permissions -p / cict_admin ".*" ".*" ".*"'
+    $adminOk = $false
+    for ($n = 1; $n -le 6; $n++) {
+      $prev = $ErrorActionPreference
+      $ErrorActionPreference = 'Continue'
+      & docker compose exec -T rabbitmq sh -c $rabbitSh
+      $adminOk = ($LASTEXITCODE -eq 0)
+      $ErrorActionPreference = $prev
+      if ($adminOk) { break }
+      Start-Sleep -Seconds 10
     }
-    if ($bucketCode -eq 200 -or $bucketCode -eq 409) { break }
-    Start-Sleep -Seconds 5
+    if ($adminOk) {
+      Log "RabbitMQ 管理账号 cict_admin 已就绪"
+    } else {
+      Log "警告: RabbitMQ 管理账号没能创建完成。服务起来后可按部署指南在 rabbitmq 容器里手工执行"
+    }
   }
-  if ($bucketCode -eq 200) {
-    Log "已创建 RustFS 存储桶 pike"
-  } elseif ($bucketCode -eq 409) {
-    Log "RustFS 存储桶 pike 已存在，跳过"
-  } else {
-    Log "警告: 创建 pike 桶返回 HTTP $bucketCode 。可打开 http://127.0.0.1:${rustfsConsole} ，用 .env 里的 RUSTFS_ACCESS_KEY / RUSTFS_SECRET_KEY 登录后手工创建"
+
+  if (Test-Profile 'rustfs') {
+    Log "创建 RustFS 存储桶 pike ..."
+    $ak = Get-EnvValue $script:EnvPath 'RUSTFS_ACCESS_KEY'
+    $sk = Get-EnvValue $script:EnvPath 'RUSTFS_SECRET_KEY'
+    $bucketCode = 0
+    for ($n = 1; $n -le 12; $n++) {
+      try {
+        $bucketCode = Invoke-S3CreateBucket "http://127.0.0.1:${rustfsPort}/pike" $ak $sk
+      } catch {
+        $bucketCode = 0
+      }
+      if ($bucketCode -eq 200 -or $bucketCode -eq 409) { break }
+      Start-Sleep -Seconds 5
+    }
+    if ($bucketCode -eq 200) {
+      Log "已创建 RustFS 存储桶 pike"
+    } elseif ($bucketCode -eq 409) {
+      Log "RustFS 存储桶 pike 已存在，跳过"
+    } else {
+      Log "警告: 创建 pike 桶返回 HTTP $bucketCode 。可打开 http://127.0.0.1:${rustfsConsole} ，用 .env 里的 RUSTFS_ACCESS_KEY / RUSTFS_SECRET_KEY 登录后手工创建"
+    }
   }
 } finally {
   Pop-Location
@@ -1324,59 +1433,57 @@ $lan = Get-LanIPv4
 $lanText = '未检测到局域网 IPv4'
 if ($lan) { $lanText = Format-HttpUrl $lan $nginxPort }
 
-if ($haveBackend) {
-  $banner = @(
-    ''
-    '==================== CICT 安装完成（Docker Desktop） ===================='
+$title = if ($DeployApp -and $haveBackend) { 'CICT 安装完成（Docker Desktop）' } else { '依赖环境已就绪（Docker Desktop）' }
+$banner = @(
+  ''
+  ("==================== {0} ====================" -f $title)
+  ("本机组件      : " + ($script:ActiveProfiles -join ','))
+)
+if ($DeployApp -and $haveBackend) {
+  $banner += @(
     "本机访问      : $localUrl"
     "局域网访问    : $lanText"
     "后端 API      : http://127.0.0.1:${cictPort}"
-    "数据库        : 127.0.0.1:${mariaPort}    账号密码见 .env 的 MARIADB_USER / MARIADB_PASSWORD"
-    "RustFS 控制台 : http://127.0.0.1:${rustfsConsole}"
-    "RabbitMQ 管理 : http://127.0.0.1:${rabbitPort}    账号 cict_admin，密码见 .env 的 RABBITMQ_ADMIN_PASSWORD"
-    "密码文件      : $($script:EnvPath)"
-    "部署目录      : $TargetDir"
     "后端镜像      : $backendImage"
-    "安装报告      : $($script:Report)"
-    ''
-    '这是本机开发/演示部署。数据落在 Docker Desktop 的 WSL2 磁盘里，不要拿它当生产环境。'
-    '生产环境请在 Ubuntu 上使用 install.sh。'
-    '若 Windows 防火墙弹出提示，允许专用网络后，局域网才能打开上面的地址。'
-    '用局域网 IP 打开页面时，把 .env 的 CICT_PUBLIC_S3_ENDPOINT 改成同一个地址，浏览器上传才签得过。'
-    ''
-    '常用命令（先 cd 到部署目录）:'
-    '  docker compose ps'
-    '  docker compose logs -f cict'
-    '  docker compose restart cict'
-    ''
-    '升级: 把新的 JAR / 前端 zip 放到 install.cmd 旁边再运行一次，或带 -AppJar -Frontend -Tag 重跑。'
-    '已有 .env 和 data 会保留。换后端时 -Tag 必须是新版本号。'
-    '======================================================================'
   )
-} else {
-  $banner = @(
-    ''
-    '==================== 依赖环境已就绪（Docker Desktop） ===================='
-    '本次未部署后端/前端（未提供 JAR，或没有可用的后端镜像）。'
-    '已启动       : MariaDB / Redis / RabbitMQ / RustFS'
-    "部署目录     : $TargetDir"
-    "密码文件     : $($script:EnvPath)"
-    "数据库       : 127.0.0.1:${mariaPort}"
-    "RustFS 控制台: http://127.0.0.1:${rustfsConsole}"
-    "RabbitMQ 管理: http://127.0.0.1:${rabbitPort}"
-    "安装报告     : $($script:Report)"
-    ''
+} elseif ($DeployApp) {
+  $banner += @(
+    '本次未启动后端和 Nginx（未提供 JAR，或没有可用的后端镜像）。'
     '下一步补应用包（会保留本次 .env 与 data）:'
     '  install.cmd -AppJar D:\pkg\cict.jar -Frontend D:\pkg\dist.zip -Tag 2.1.2'
-    '或把 JAR 与前端 zip 放到 install.cmd 同目录后双击。'
-    '======================================================================'
   )
 }
+if (Test-Profile 'mariadb') {
+  $banner += "数据库        : 127.0.0.1:${mariaPort}    账号密码见 .env 的 MARIADB_USER / MARIADB_PASSWORD"
+}
+if (Test-Profile 'rustfs') {
+  $banner += "RustFS 控制台 : http://127.0.0.1:${rustfsConsole}"
+}
+if (Test-Profile 'rabbitmq') {
+  $banner += "RabbitMQ 管理 : http://127.0.0.1:${rabbitPort}    账号 cict_admin，密码见 .env 的 RABBITMQ_ADMIN_PASSWORD"
+}
+$banner += @(
+  "密码文件      : $($script:EnvPath)"
+  "部署目录      : $TargetDir"
+  "安装报告      : $($script:Report)"
+  ''
+  '这是本机开发/演示部署。数据落在 Docker Desktop 的 WSL2 磁盘里，不要拿它当生产环境。'
+  '生产环境请在 Ubuntu 上使用 install.sh。'
+  '跨机时把提供服务那台机器的库账号和 RustFS 密钥原样抄到应用机。已填写的 CICT_PUBLIC_S3_ENDPOINT 不会被覆盖成 127.0.0.1。'
+  '用局域网 IP 打开页面时，把 .env 的 CICT_PUBLIC_S3_ENDPOINT 改成同一个地址，浏览器上传才签得过。'
+  ''
+  '常用命令（先 cd 到部署目录）:'
+  '  docker compose ps'
+  ''
+  '升级: 把新的 JAR / 前端 zip 放到 install.cmd 旁边再运行一次，或带 -AppJar -Frontend -Tag 重跑。'
+  '换本机组件用 -ComposeProfiles。已有 .env 和 data 会保留。'
+  '======================================================================'
+)
 Write-Host ($banner -join "`r`n")
 foreach ($line in $banner) { Add-ReportLine $line }
 Log '安装完成。'
 
-if ($haveBackend -and -not $NoBrowser) {
+if ($DeployApp -and $haveBackend -and -not $NoBrowser) {
   try { Start-Process $localUrl } catch { Log "未能打开浏览器，请手动访问 $localUrl" }
 }
 exit 0
