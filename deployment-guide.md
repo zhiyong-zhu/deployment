@@ -2122,7 +2122,39 @@ ss -lntp | grep 9090
 
 ## 第 6 章 备选路线：Ubuntu 直装离线安装
 
-> 在无网络的 Ubuntu 24.04 环境下，先在联网的同版本机器上下载全部 deb 包和源码，打包后拷贝至离线服务器安装。安装步骤和配置与第 5 章相同，区别在于获取软件包的方式。
+> 在无网络的 Ubuntu 24.04 环境下，先在联网的同版本机器上下载全部 deb 包和源码，打包后拷贝至离线服务器安装。安装步骤和配置与第 5 章相同，区别在于获取软件包的方式。推荐使用 [6.0](#60-一键离线包推荐入口) 的脚本；6.1 起是同一流程的手工步骤。
+
+### 6.0 一键离线包（推荐入口）
+
+脚本在 `installer/offline/`，只覆盖 systemd 直装。Docker 离线包仍用第 4 章的 `deploy/bundle/`。
+
+联网的 Ubuntu 24.04 amd64（与目标机同架构、同系统版本）上制包。`--app-jar` 和 `--frontend` 都可以省略：省略时离线包只含运行环境。
+
+```bash
+cd installer/offline
+sudo ./build-offline.sh --tag 2.1.2
+# 或者把应用一并打进去
+sudo ./build-offline.sh --app-jar /path/to/cict.jar --frontend /path/to/dist.zip --tag 2.1.2
+```
+
+离线目标机：
+
+```bash
+sha256sum -c cict-direct-offline-<tag>.tar.gz.sha256
+tar -xzf cict-direct-offline-<tag>.tar.gz
+cd cict-direct-offline
+sudo ./install-offline.sh
+```
+
+没有 JAR 或前端时命令仍然成功，先装完 MariaDB、Redis、RabbitMQ、OpenJDK 17、Nginx 和 RustFS。之后在同一目录补上应用：
+
+```bash
+sudo ./install-offline.sh --app-jar /path/to/cict.jar --frontend /path/to/dist.zip
+```
+
+只补 JAR 或只补前端也可以。重复执行保留 `/data/db/mysql`、RustFS 数据和 `/etc/cict/secrets.env`。密码在目标机首次安装时生成，权限 600，不进入离线包，也不写入 `/var/log/cict-installer/direct-offline-report.txt`。脚本不启用 UFW。
+
+制包机会写入 MariaDB 11.4 与 Team RabbitMQ 的 apt 源（与 6.2 相同），只下载不安装这些服务。配置模板与在线安装器一致，并按内存计算 InnoDB buffer pool 和 JVM 堆。细节见 `installer/offline/README.md`。
 
 ### 6.1 联网机器准备
 
@@ -2396,6 +2428,8 @@ sudo mv rustfs /usr/local/bin/
 |---------|---------|
 | 前端代码 | 按 [5.9 部署前后端代码](#59-部署前后端代码) 先解压到临时目录、验证 `index.html`，再用 `rsync --delete` 替换并 reload |
 | 后端代码 | 1. 上传新 JAR 到 `/data/app/cict/releases/`<br>2. 将 `current.jar` 原子切换到新版本<br>3. `sudo systemctl restart cict`；回滚时把符号链接切回旧版本 |
+
+使用 [6.0 一键离线包](#60-一键离线包推荐入口) 时，在解压目录执行 `sudo ./install-offline.sh --app-jar <新jar> --frontend <新zip或目录>`。已有数据目录和 `/etc/cict/secrets.env` 会保留。只换前端或只换 JAR 时，另一个参数可以不写。
 
 ### A.2 直接安装服务管理速查表
 
