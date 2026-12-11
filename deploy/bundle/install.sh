@@ -17,11 +17,58 @@ FRONTEND=""
 TAG=""
 SKIP_ENGINE=0
 FORCE_ENV=0
+PROFILES_ARG=""
+PROFILES_EXPLICIT=0
+ACTIVE_PROFILES=""
+SKIP_TAG_SYNC=0
 DOCKER_APT_MIRROR=""
 REGISTRY_MIRRORS=""
 
 log() { printf '[install] %s\n' "$*"; }
 die() { log "错误: $*" >&2; exit 1; }
+
+# 本机组件。空字符串表示四个全开，与「不写 COMPOSE_PROFILES」相同。
+normalize_profiles() {
+  local raw="${1// /}"
+  [[ -n "$raw" ]] || raw="mariadb,rustfs,rabbitmq,app"
+  local IFS=','
+  local -a parts=()
+  read -ra parts <<< "$raw"
+  local seen="" p
+  for p in "${parts[@]}"; do
+    [[ -n "$p" ]] || continue
+    case "$p" in
+      mariadb|rustfs|rabbitmq|app) ;;
+      *) die "未知组件: $p（可选 mariadb,rustfs,rabbitmq,app）" ;;
+    esac
+    [[ ",$seen," == *",$p,"* ]] && continue
+    seen="${seen:+$seen,}$p"
+  done
+  [[ -n "$seen" ]] || die "COMPOSE_PROFILES 不能为空"
+  ACTIVE_PROFILES="$seen"
+}
+
+profile_enabled() {
+  [[ ",$ACTIVE_PROFILES," == *",$1,"* ]]
+}
+
+apply_rustfs_upstream() {
+  local conf="$TARGET_DIR/nginx/conf.d/cict.conf"
+  [[ -f "$conf" ]] || return 0
+  local upstream
+  upstream="$(grep -E '^CICT_RUSTFS_UPSTREAM=' "$TARGET_DIR/.env" | head -1 | cut -d= -f2- || true)"
+  [[ -n "$upstream" ]] || upstream="http://rustfs:9000"
+  [[ "$upstream" =~ ^https?://[^[:space:]]+$ ]] || die "CICT_RUSTFS_UPSTREAM 必须以 http:// 或 https:// 开头: $upstream"
+  python3 - "$conf" "$upstream" <<'PY'
+import pathlib, re, sys
+path, upstream = sys.argv[1], sys.argv[2]
+file = pathlib.Path(path)
+text = file.read_text(encoding="utf-8").replace("__CICT_RUSTFS_UPSTREAM__", upstream)
+text, _ = re.subn(r"(?m)^(\s*set\s+\$rustfs_s3\s+)\S+;", lambda m: m.group(1) + upstream + ";", text, count=1)
+file.write_text(text, encoding="utf-8")
+PY
+  log "Nginx /pike/ 上游: $upstream"
+}
 
 usage() {
   cat <<'USAGE'
@@ -39,8 +86,11 @@ usage() {
                      /etc/cict-docker/deploy.env 记录的上次部署路径）
   --skip-engine     已安装 Docker 时跳过 Docker Engine 安装（离线模式跳过离线包安装，在线模式跳过官方源安装）
   --force-env       丢弃现有 .env 并重新生成随机密码（会与已有数据卷中的旧密码不一致，慎用）
-  --online          在线模式。--app-jar / --frontend 均可选：都不提供时只装 Docker 与依赖服务
-                    （MariaDB/Redis/RabbitMQ/RustFS）；补应用包后带参数重跑即可
+  --profiles LIST   本机组件，逗号分隔：mariadb,rustfs,rabbitmq,app。
+                    写入 .env 的 COMPOSE_PROFILES。不传则沿用已有 .env，仍没有则四个全开。
+                    不含 app 时不部署后端和 Nginx
+  --online          在线模式。--app-jar / --frontend 均可选：都不提供时只装 Docker 与
+                    本机 profile 里的依赖服务，不启动后端和 Nginx；补应用包后带参数重跑即可
   --docker-apt-mirror BASE  指定 Docker apt 源基地址（如 https://mirrors.aliyun.com/docker-ce）。
                            默认自动探测：官方 → 阿里云 → 中科大 → 清华，用第一个可达的源
   --registry-mirror URL    Docker 镜像加速器，可多次传入。默认自动探测：Docker Hub 直连可用则
@@ -54,6 +104,7 @@ while [[ $# -gt 0 ]]; do
     --target-dir) TARGET_DIR="${2:-}"; TARGET_DIR_EXPLICIT=1; shift 2 ;;
     --skip-engine) SKIP_ENGINE=1; shift ;;
     --force-env) FORCE_ENV=1; shift ;;
+    --profiles) PROFILES_ARG="${2:-}"; PROFILES_EXPLICIT=1; shift 2 ;;
     --console-only) CONSOLE_ONLY=1; shift ;;
     --online) ONLINE=1; shift ;;
     --app-jar) APP_JAR="${2:-}"; shift 2 ;;
@@ -154,15 +205,15 @@ if [[ "$ONLINE" -eq 1 ]]; then
   [[ -f "$DEPLOY_DIR/docker-compose.yml" ]] || die "未找到部署文件目录（应在 deploy/bundle/ 下执行）"
   [[ -f "$DEPLOY_DIR/.env.example" ]] || die "缺少 $DEPLOY_DIR/.env.example"
   SRC="$DEPLOY_DIR"
-  # --console-only 不部署应用，跳过产物校验；--app-jar 与 --frontend 各自可选，
-  # 都不提供时只装 Docker 与依赖服务（见第 6 步 HAVE_BACKEND）
+  # --console-only 不部署应用。--app-jar / --frontend 均可选；
+  # 都不提供时只装依赖服务（见第 6 步 HAVE_BACKEND）。不含 app 的机器不部署后端。
   if [[ "$CONSOLE_ONLY" -eq 0 ]]; then
     [[ -z "$APP_JAR" || -f "$APP_JAR" ]] || die "JAR 文件不存在: $APP_JAR"
     [[ -z "$FRONTEND" || -e "$FRONTEND" ]] || die "前端产物不存在: $FRONTEND"
-    if [[ -n "$APP_JAR" ]]; then
-      [[ -n "$TAG" && "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "升级后端必须提供合法版本标签 --tag"
+    if [[ -n "$TAG" && ! "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+      die "版本标签不合法: $TAG"
     fi
-    if [[ "$FRONTEND" == *.zip ]] && ! command -v unzip >/dev/null 2>&1; then
+    if [[ -n "$FRONTEND" && "$FRONTEND" == *.zip ]] && ! command -v unzip >/dev/null 2>&1; then
       die "解压前端 zip 需要 unzip（sudo apt install -y unzip）"
     fi
   fi
@@ -210,6 +261,28 @@ if [[ "$TARGET_DIR_EXPLICIT" -ne 1 && -f "$STATE_FILE" ]]; then
     log "沿用上次部署路径 ${TARGET_DIR}（记录于 ${STATE_FILE}），如需更换请显式传 --target-dir"
   elif [[ -n "$LAST_DIR" ]]; then
     log "记录中的路径 $LAST_DIR 已无部署文件，本次使用默认路径 $TARGET_DIR"
+  fi
+fi
+
+if [[ "$PROFILES_EXPLICIT" -eq 1 ]]; then
+  normalize_profiles "$PROFILES_ARG"
+elif [[ -f "$TARGET_DIR/.env" ]]; then
+  normalize_profiles "$(grep -E '^COMPOSE_PROFILES=' "$TARGET_DIR/.env" | head -1 | cut -d= -f2- || true)"
+else
+  normalize_profiles ""
+fi
+log "本机组件: $ACTIVE_PROFILES"
+if [[ "$ONLINE" -eq 1 && "$CONSOLE_ONLY" -eq 0 ]]; then
+  if profile_enabled app; then
+    if [[ -n "$APP_JAR" ]]; then
+      [[ -n "$TAG" && "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "升级后端必须提供合法版本标签 --tag"
+    else
+      log "未提供 JAR 时不启动后端和 Nginx，只安装本机 profile 里的依赖服务"
+    fi
+  else
+    log "本机不含 app，不部署后端和 Nginx，忽略 JAR/前端"
+    APP_JAR=""
+    FRONTEND=""
   fi
 fi
 
@@ -432,8 +505,13 @@ if [[ "$ONLINE" -eq 1 ]]; then
       die "前端产物中找不到 index.html: $FRONTEND"
     fi
   fi
-  # 有 JAR 用本次 --tag；否则沿用已有 .env；都没有则用 pending（仅装依赖环境）
-  if [[ -n "$APP_JAR" ]]; then
+  # 不含 app 时不部署后端，标签只为了让 compose 能解析镜像名，不覆盖已有值。
+  # 有 JAR 用本次 --tag；否则沿用已有 .env；都没有则用 pending（仅装依赖环境）。
+  if ! profile_enabled app; then
+    BUNDLE_TAG="$(grep -E '^CICT_IMAGE_TAG=' "$TARGET_DIR/.env" 2>/dev/null | cut -d= -f2 || true)"
+    [[ -n "$BUNDLE_TAG" && "$BUNDLE_TAG" != *"__"* ]] || BUNDLE_TAG="unused"
+    SKIP_TAG_SYNC=1
+  elif [[ -n "$APP_JAR" ]]; then
     BUNDLE_TAG="$TAG"
   else
     BUNDLE_TAG="$(grep -E '^CICT_IMAGE_TAG=' "$TARGET_DIR/.env" 2>/dev/null | cut -d= -f2 || true)"
@@ -490,6 +568,9 @@ if [[ ! -f "$TARGET_DIR/.env" || "$FORCE_ENV" -eq 1 ]]; then
   umask 077
   : > "$TARGET_DIR/.env"
   while IFS= read -r line; do
+    if [[ "$line" =~ ^COMPOSE_PROFILES= ]]; then
+      line="COMPOSE_PROFILES=$ACTIVE_PROFILES"
+    fi
     if [[ "$line" =~ __RANDOM_HEX_([0-9]+)__ ]]; then
       n="${BASH_REMATCH[1]}"
       line="${line//__RANDOM_HEX_${n}__/$(openssl rand -hex "$n")}"
@@ -500,8 +581,20 @@ if [[ ! -f "$TARGET_DIR/.env" || "$FORCE_ENV" -eq 1 ]]; then
   chmod 600 "$TARGET_DIR/.env"
   log "密码仅保存在 $TARGET_DIR/.env（权限 600），请立即备份到密码管理系统"
 else
-  log "保留现有 .env，同步镜像版本标签为 $BUNDLE_TAG"
-  sed -i "s/^CICT_IMAGE_TAG=.*/CICT_IMAGE_TAG=$BUNDLE_TAG/" "$TARGET_DIR/.env"
+  if [[ "$SKIP_TAG_SYNC" -eq 1 ]]; then
+    log "保留现有 .env（本机不含 app，不改镜像版本标签）"
+  else
+    log "保留现有 .env，同步镜像版本标签为 $BUNDLE_TAG"
+    sed -i "s/^CICT_IMAGE_TAG=.*/CICT_IMAGE_TAG=$BUNDLE_TAG/" "$TARGET_DIR/.env"
+  fi
+  if [[ "$PROFILES_EXPLICIT" -eq 1 ]]; then
+    if grep -qE '^COMPOSE_PROFILES=' "$TARGET_DIR/.env"; then
+      sed -i "s|^COMPOSE_PROFILES=.*|COMPOSE_PROFILES=$ACTIVE_PROFILES|" "$TARGET_DIR/.env"
+    else
+      printf 'COMPOSE_PROFILES=%s\n' "$ACTIVE_PROFILES" >> "$TARGET_DIR/.env"
+    fi
+    log "已按 --profiles 写入 COMPOSE_PROFILES=$ACTIVE_PROFILES"
+  fi
   # 存量部署补齐 .env.example 新增的变量（保留已有值不动）：
   # 否则新增配置项（如 CICT_PUBLIC_S3_ENDPOINT）永远到不了已有 .env，对应功能静默失效
   local_env_key() { grep -E "^$1=" "$TARGET_DIR/.env" >/dev/null 2>&1 && return 0 || return 1; }
@@ -538,11 +631,13 @@ done
 chown -R 10001:10001 "$TARGET_DIR/logs/cict"
 # RustFS 官方镜像以非 root 用户运行（本版本为 UID 10001），数据与日志目录必须允许其写入，
 # 否则启动时报 Permission denied 并进入重启循环。优先从镜像 Config.User 读取实际 UID。
-RUSTFS_IMAGE="$(grep -E '^    image: *rustfs/rustfs:' "$TARGET_DIR/docker-compose.yml" | awk '{print $2}' | head -1)"
-RUSTFS_UID="$(docker image inspect "${RUSTFS_IMAGE:-rustfs/rustfs:1.0.0-rc.2}" --format '{{.Config.User}}' 2>/dev/null || true)"
-case "$RUSTFS_UID" in ''|*[!0-9]*) RUSTFS_UID="10001" ;; esac
-log "RustFS 容器运行用户 UID: $RUSTFS_UID，授权其数据与日志目录"
-chown -R "$RUSTFS_UID:$RUSTFS_UID" "$TARGET_DIR/data/rustfs" "$TARGET_DIR/logs/rustfs"
+if profile_enabled rustfs; then
+  RUSTFS_IMAGE="$(grep -E '^    image: *rustfs/rustfs:' "$TARGET_DIR/docker-compose.yml" | awk '{print $2}' | head -1)"
+  RUSTFS_UID="$(docker image inspect "${RUSTFS_IMAGE:-rustfs/rustfs:1.0.0-rc.2}" --format '{{.Config.User}}' 2>/dev/null || true)"
+  case "$RUSTFS_UID" in ''|*[!0-9]*) RUSTFS_UID="10001" ;; esac
+  log "RustFS 容器运行用户 UID: $RUSTFS_UID，授权其数据与日志目录"
+  chown -R "$RUSTFS_UID:$RUSTFS_UID" "$TARGET_DIR/data/rustfs" "$TARGET_DIR/logs/rustfs"
+fi
 
 # ===== 6. 启动服务 =====
 cd "$TARGET_DIR"
@@ -654,28 +749,53 @@ PYEOF
   fi
 fi
 
-log "校验 Nginx 语法..."
-docker compose run --rm --no-deps nginx nginx -t
-
-WAIT_NAMES=(cict-mariadb cict-redis cict-rabbitmq cict-rustfs)
-if [[ "$HAVE_BACKEND" -eq 1 ]]; then
-  log "启动全部服务..."
-  docker compose up -d
-  # conf.d 是目录 bind mount，其内容更新不会触发 compose 重建容器：
-  # 显式强制重建 nginx，确保加载的是本轮刚同步的配置而非残留旧配置
-  docker compose up -d --force-recreate nginx
-  WAIT_NAMES+=(cict-app cict-nginx)
-else
-  log "启动依赖服务（mariadb redis rabbitmq rustfs）..."
-  docker compose up -d mariadb redis rabbitmq rustfs
+# 离线模式镜像已在第 2 步 docker load 载入，在线模式刚拉取完成。
+# 有 app 但没有可用后端时，仍启动 Redis，不启动 cict / nginx（与「先只装依赖」一致）。
+apply_rustfs_upstream
+if profile_enabled app && [[ "$HAVE_BACKEND" -eq 1 ]]; then
+  log "校验 Nginx 语法..."
+  docker compose run --rm --no-deps nginx nginx -t
 fi
+
+START_SERVICES=()
+profile_enabled mariadb && START_SERVICES+=(mariadb)
+profile_enabled rabbitmq && START_SERVICES+=(rabbitmq)
+profile_enabled rustfs && START_SERVICES+=(rustfs)
+if profile_enabled app; then
+  START_SERVICES+=(redis)
+  if [[ "$HAVE_BACKEND" -eq 1 ]]; then
+    START_SERVICES+=(cict nginx)
+  else
+    log "没有可用后端，本次不启动 cict / nginx"
+  fi
+fi
+log "启动本机服务: ${START_SERVICES[*]-（无）}"
+docker compose up -d "${START_SERVICES[@]}"
+# conf.d 是目录 bind mount，其内容更新不会触发 compose 重建容器：
+# 显式强制重建 nginx，确保加载的是本轮刚同步的配置而非残留旧配置
+if profile_enabled app && [[ "$HAVE_BACKEND" -eq 1 ]]; then
+  docker compose up -d --force-recreate nginx
+fi
+
+EXPECT_CONTAINERS=()
+HEALTH_CONTAINERS=()
+profile_enabled mariadb && EXPECT_CONTAINERS+=(cict-mariadb) && HEALTH_CONTAINERS+=(cict-mariadb)
+if profile_enabled app; then
+  EXPECT_CONTAINERS+=(cict-redis)
+  HEALTH_CONTAINERS+=(cict-redis)
+  if [[ "$HAVE_BACKEND" -eq 1 ]]; then
+    EXPECT_CONTAINERS+=(cict-app cict-nginx)
+  fi
+fi
+profile_enabled rabbitmq && EXPECT_CONTAINERS+=(cict-rabbitmq) && HEALTH_CONTAINERS+=(cict-rabbitmq)
+profile_enabled rustfs && EXPECT_CONTAINERS+=(cict-rustfs)
 
 log "等待服务就绪..."
 READY=0
 FAIL_FAST=""
 for _ in $(seq 1 60); do
   ok=1
-  for name in "${WAIT_NAMES[@]}"; do
+  for name in "${EXPECT_CONTAINERS[@]}"; do
     state="$(docker inspect -f '{{.State.Status}}' "$name" 2>/dev/null || echo missing)"
     [[ "$state" = "running" ]] || ok=0
     # 重启循环 = 确定性崩溃，继续等待没有意义，快速失败
@@ -687,11 +807,11 @@ for _ in $(seq 1 60); do
       fi
     fi
   done
-  for name in cict-mariadb cict-redis cict-rabbitmq; do
+  for name in "${HEALTH_CONTAINERS[@]}"; do
     [[ "$(docker inspect -f '{{.State.Health.Status}}' "$name" 2>/dev/null || echo none)" = "healthy" ]] || ok=0
   done
-  # 有后端时：cict 容器无 healthcheck，用端口探测确认 Spring Boot 已真正监听 9090
-  if [[ "$HAVE_BACKEND" -eq 1 && "$ok" -eq 1 ]]; then
+  # cict 容器无 healthcheck，用端口探测确认 Spring Boot 已真正监听 9090（容器 running ≠ 应用就绪）
+  if [[ "$HAVE_BACKEND" -eq 1 && "$ok" -eq 1 ]] && profile_enabled app; then
     docker exec cict-app bash -c 'exec 3<>/dev/tcp/127.0.0.1/9090' 2>/dev/null || ok=0
   fi
   if [[ "$ok" -eq 1 ]]; then READY=1; break; fi
@@ -700,7 +820,7 @@ done
 docker compose ps
 if [[ "$READY" -ne 1 ]]; then
   log "以下服务未就绪，打印最近日志辅助排障："
-  for name in "${WAIT_NAMES[@]}"; do
+  for name in "${EXPECT_CONTAINERS[@]}"; do
     state="$(docker inspect -f '{{.State.Status}}' "$name" 2>/dev/null || echo missing)"
     health="$(docker inspect -f '{{.State.Health.Status}}' "$name" 2>/dev/null || true)"
     if [[ "$state" = "running" && ( -z "$health" || "$health" = "healthy" ) ]]; then
@@ -713,41 +833,47 @@ if [[ "$READY" -ne 1 ]]; then
   die "部分服务未在 5 分钟内就绪，详见上方日志；完整日志: docker compose logs <服务>"
 fi
 
+env_val() { grep -E "^$1=" "$TARGET_DIR/.env" | cut -d= -f2; }
+
 # 空库检测：应用不会自动建表，空库将导致启动即崩溃（典型报错 Table 'cict.sys_dict_data' doesn't exist）
-TABLE_COUNT="$(docker compose exec -T mariadb sh -c 'mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -N -B -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE()" cict' 2>/dev/null || echo -1)"
-if [[ "${TABLE_COUNT:-"-1"}" = "0" ]]; then
-  log "提示: cict 数据库当前为空。应用集成了 Liquibase，首次成功启动时会自动建表；"
-  log "      若启动仍报 Table ... doesn't exist，通常是 MariaDB 数据目录属主被破坏（errno 13，见第 5 步说明）或版本未带自动建表（此时按部署指南“数据库初始化”手工导入）"
+if profile_enabled mariadb; then
+  TABLE_COUNT="$(docker compose exec -T mariadb sh -c 'mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -N -B -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE()" cict' 2>/dev/null || echo -1)"
+  if [[ "${TABLE_COUNT:-"-1"}" = "0" ]]; then
+    log "提示: cict 数据库当前为空。应用集成了 Liquibase，首次成功启动时会自动建表；"
+    log "      若启动仍报 Table ... doesn't exist，通常是 MariaDB 数据目录属主被破坏（errno 13，见第 5 步说明）或版本未带自动建表（此时按部署指南“数据库初始化”手工导入）"
+  fi
 fi
 
-# ===== 7. 创建 RabbitMQ 管理账号（幂等） =====
-log "配置 RabbitMQ 管理账号..."
-admin_ok=0
-for _ in $(seq 1 6); do
-  if docker compose exec -T rabbitmq sh -c '
-    rabbitmqctl set_user_tags "$RABBITMQ_DEFAULT_USER" &&
-    if ! rabbitmqctl list_users --silent | awk "{print \$1}" | grep -qx cict_admin; then
-      rabbitmqctl add_user cict_admin "$RABBITMQ_ADMIN_PASSWORD"
-    fi &&
-    rabbitmqctl set_user_tags cict_admin administrator &&
-    rabbitmqctl set_permissions -p / cict_admin ".*" ".*" ".*"
-  '; then admin_ok=1; break; fi
-  sleep 10
-done
-[[ "$admin_ok" -eq 1 ]] || log "警告: RabbitMQ 管理账号创建未完成，请按部署指南 3.9 手工执行"
+# ===== 7. 创建 RabbitMQ 管理账号（仅本机有队列时） =====
+if profile_enabled rabbitmq; then
+  log "配置 RabbitMQ 管理账号..."
+  admin_ok=0
+  for _ in $(seq 1 6); do
+    if docker compose exec -T rabbitmq sh -c '
+      rabbitmqctl set_user_tags "$RABBITMQ_DEFAULT_USER" &&
+      if ! rabbitmqctl list_users --silent | awk "{print \$1}" | grep -qx cict_admin; then
+        rabbitmqctl add_user cict_admin "$RABBITMQ_ADMIN_PASSWORD"
+      fi &&
+      rabbitmqctl set_user_tags cict_admin administrator &&
+      rabbitmqctl set_permissions -p / cict_admin ".*" ".*" ".*"
+    '; then admin_ok=1; break; fi
+    sleep 10
+  done
+  [[ "$admin_ok" -eq 1 ]] || log "警告: RabbitMQ 管理账号创建未完成，请按部署指南 3.9 手工执行"
+fi
 
-# ===== 8. 创建 RustFS pike 存储桶（幂等，标准 S3 API + curl SigV4 签名） =====
-env_val() { grep -E "^$1=" "$TARGET_DIR/.env" | cut -d= -f2; }
-RUSTFS_BIND="$(env_val ADMIN_BIND_ADDRESS)"; RUSTFS_BIND="${RUSTFS_BIND:-127.0.0.1}"
-RUSTFS_PORT_V="$(env_val RUSTFS_PORT)"; RUSTFS_PORT_V="${RUSTFS_PORT_V:-9000}"
-BUCKET_CODE="$(curl -s -o /dev/null -w '%{http_code}' --aws-sigv4 aws:amz:us-east-1:s3 \
-  --user "$(env_val RUSTFS_ACCESS_KEY):$(env_val RUSTFS_SECRET_KEY)" \
-  -X PUT "http://${RUSTFS_BIND}:${RUSTFS_PORT_V}/pike" || echo 000)"
-case "$BUCKET_CODE" in
-  200) log "已创建 RustFS 存储桶 pike" ;;
-  409) log "RustFS 存储桶 pike 已存在，跳过" ;;
-  *) log "警告: 创建 pike 桶返回 HTTP $BUCKET_CODE，请按部署指南 3.10 手工创建" ;;
-esac
+# ===== 8. 创建 RustFS pike 存储桶（仅本机有 RustFS；打本机 127.0.0.1，不走管理口绑定地址） =====
+if profile_enabled rustfs; then
+  RUSTFS_PORT_V="$(env_val RUSTFS_PORT)"; RUSTFS_PORT_V="${RUSTFS_PORT_V:-9000}"
+  BUCKET_CODE="$(curl -s -o /dev/null -w '%{http_code}' --aws-sigv4 aws:amz:us-east-1:s3 \
+    --user "$(env_val RUSTFS_ACCESS_KEY):$(env_val RUSTFS_SECRET_KEY)" \
+    -X PUT "http://127.0.0.1:${RUSTFS_PORT_V}/pike" || echo 000)"
+  case "$BUCKET_CODE" in
+    200) log "已创建 RustFS 存储桶 pike" ;;
+    409) log "RustFS 存储桶 pike 已存在，跳过" ;;
+    *) log "警告: 创建 pike 桶返回 HTTP $BUCKET_CODE，请按部署指南 3.10 手工创建" ;;
+  esac
+fi
 
 # ===== 9. 安装/更新运维控制台（幂等；实现见文件头部的 install_console 函数） =====
 install_console
@@ -768,48 +894,38 @@ SERVER_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
 NGINX_PORT="$(env_val NGINX_PORT)"; NGINX_PORT="${NGINX_PORT:-80}"
 CICT_PORT_V="$(env_val CICT_PORT)"; CICT_PORT_V="${CICT_PORT_V:-9090}"
 MARIADB_PORT_V="$(env_val MARIADB_PORT)"; MARIADB_PORT_V="${MARIADB_PORT_V:-3306}"
-if [[ "$HAVE_BACKEND" -eq 1 ]]; then
-  cat <<EOF
-
-==================== CICT 安装完成 ====================
-访问地址      : http://${SERVER_IP:-<服务器IP>}:${NGINX_PORT}
-运维控制台    : http://127.0.0.1:8788/?token=${CONSOLE_TOKEN}
-                 （远程先建隧道: ssh -L 8788:127.0.0.1:8788 <用户>@${SERVER_IP:-<服务器IP>}）
-后端 API 直连 : http://${SERVER_IP:-<服务器IP>}:${CICT_PORT_V}（绕过 nginx，供外部系统直连）
-数据库直连    : ${SERVER_IP:-<服务器IP>}:${MARIADB_PORT_V}（账号与密码见 .env 的 MARIADB_USER/MARIADB_PASSWORD）
-密码文件      : $TARGET_DIR/.env （权限 600，含全部随机密码，请立即备份）
-后端镜像版本  : $BUNDLE_TAG
-
-后续步骤:
-  1. RustFS 存储桶 pike 已在本安装中自动创建；如需控制台核对:
-     直接访问 http://${SERVER_IP:-<服务器IP>}:9001（使用 .env 中 RUSTFS_ACCESS_KEY/SECRET_KEY 登录）
-  2. 后端 ${CICT_PORT_V}、MariaDB ${MARIADB_PORT_V} 与 RustFS 9000/9001 已绑定 0.0.0.0 对外直连
-     （RustFS 仅凭 AK/SK 认证，无匿名访问），请在防火墙限制来源网段；
-     RabbitMQ 管理端口 15672 仍只绑定 127.0.0.1，远程访问走 SSH 隧道
-  3. 日常运维（改配置并应用、重启单个服务、独立升级前后端、看日志）优先使用运维控制台；
-     命令行等价操作: cd $TARGET_DIR 后 docker compose ps / logs -f <服务名>
-  4. 后续升级: 在线环境重跑本命令并换新 tag；离线环境用新包重跑；不带 --target-dir 时自动沿用本次
-     部署路径（记录于 ${STATE_FILE}）。详见部署指南附录 A.3
-
-=======================================================
-EOF
-else
-  cat <<EOF
-
-==================== 依赖环境已就绪 ====================
-本次未部署后端/前端（未提供 --app-jar，或没有可用的后端镜像）。
-已启动     : MariaDB / Redis / RabbitMQ / RustFS
-部署目录   : $TARGET_DIR
-密码文件   : $TARGET_DIR/.env （权限 600，请立即备份）
-运维控制台 : http://127.0.0.1:8788/?token=${CONSOLE_TOKEN}
-              （远程先建隧道: ssh -L 8788:127.0.0.1:8788 <用户>@${SERVER_IP:-<服务器IP>}）
-数据库直连 : ${SERVER_IP:-<服务器IP>}:${MARIADB_PORT_V}
-RustFS     : http://${SERVER_IP:-<服务器IP>}:9001
-
-下一步补应用包（会保留本次 .env 与数据卷）:
-  sudo ./install.sh --online --app-jar <jar> --frontend <zip或目录> --tag <唯一版本号>
-
-=======================================================
-EOF
-fi
+RUSTFS_PORT_V="$(env_val RUSTFS_PORT)"; RUSTFS_PORT_V="${RUSTFS_PORT_V:-9000}"
+{
+  echo
+  if profile_enabled app && [[ "$HAVE_BACKEND" -eq 1 ]]; then
+    echo "==================== CICT 安装完成 ===================="
+  else
+    echo "==================== 依赖环境已就绪 ===================="
+  fi
+  echo "本机组件      : $ACTIVE_PROFILES"
+  if profile_enabled app && [[ "$HAVE_BACKEND" -eq 1 ]]; then
+    echo "访问地址      : http://${SERVER_IP:-<服务器IP>}:${NGINX_PORT}"
+    echo "后端 API 直连 : http://${SERVER_IP:-<服务器IP>}:${CICT_PORT_V}（绕过 nginx，供外部系统直连）"
+    echo "后端镜像版本  : $BUNDLE_TAG"
+  elif profile_enabled app; then
+    echo "本次未启动后端和 Nginx（未提供 --app-jar，或没有可用的后端镜像）。"
+    echo "下一步补应用包（会保留本次 .env 与数据卷）:"
+    echo "  sudo ./install.sh --online --app-jar <jar> --frontend <zip或目录> --tag <唯一版本号>"
+  fi
+  echo "运维控制台    : http://127.0.0.1:8788/?token=${CONSOLE_TOKEN}"
+  echo "                 （远程先建隧道: ssh -L 8788:127.0.0.1:8788 <用户>@${SERVER_IP:-<服务器IP>}）"
+  if profile_enabled mariadb; then
+    echo "数据库直连    : ${SERVER_IP:-<服务器IP>}:${MARIADB_PORT_V}（账号与密码见 .env 的 MARIADB_USER/MARIADB_PASSWORD）"
+  fi
+  if profile_enabled rustfs; then
+    echo "RustFS        : http://${SERVER_IP:-<服务器IP>}:${RUSTFS_PORT_V}  控制台端口见 RUSTFS_CONSOLE_PORT"
+  fi
+  echo "密码文件      : $TARGET_DIR/.env （权限 600，含全部随机密码，请立即备份）"
+  echo
+  echo "跨机时把提供服务那台机器的账号原样抄到应用机：MARIADB_DATABASE/USER/PASSWORD 与 RUSTFS_ACCESS_KEY/SECRET_KEY。"
+  echo "队列若留在应用机，RabbitMQ 密码由应用机自己生成。浏览器预签地址是 CICT_PUBLIC_S3_ENDPOINT，不要在拆机后留空。"
+  echo "日常运维优先使用运维控制台。命令行: cd $TARGET_DIR 后 docker compose ps / logs -f <服务名>"
+  echo "后续升级不带 --target-dir 时沿用 ${STATE_FILE} 记录的路径；换组件用 --profiles。"
+  echo "======================================================="
+}
 log "安装完成。"

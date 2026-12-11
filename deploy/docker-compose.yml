@@ -1,6 +1,10 @@
+# 本机启动哪些服务由 .env 的 COMPOSE_PROFILES 决定（docker compose 自动读取）。
+# mariadb / rustfs / rabbitmq 可拆到别的机器；app = Redis + 后端 + Nginx，三者不拆。
+# 不写 COMPOSE_PROFILES 时 compose 不会启动任何带 profile 的服务，安装脚本会补上四个全开。
 services:
   # ============ MariaDB 11.4 ============
   mariadb:
+    profiles: ["mariadb"]
     image: mariadb:11.4
     container_name: cict-mariadb
     restart: unless-stopped
@@ -32,6 +36,7 @@ services:
 
   # ============ Redis 7.4 ============
   redis:
+    profiles: ["app"]
     image: redis:7.4.10
     container_name: cict-redis
     restart: unless-stopped
@@ -52,6 +57,7 @@ services:
 
   # ============ RabbitMQ 4.3 ============
   rabbitmq:
+    profiles: ["rabbitmq"]
     image: rabbitmq:4.3.4-management
     container_name: cict-rabbitmq
     restart: unless-stopped
@@ -62,6 +68,9 @@ services:
     volumes:
       - ./data/rabbitmq:/var/lib/rabbitmq
     ports:
+      # AMQP 默认只绑 127.0.0.1，和原先「5672 不映射到局域网」一致。
+      # 队列给别的机器用时，把 RABBITMQ_BIND_ADDRESS 改成 0.0.0.0。
+      - "${RABBITMQ_BIND_ADDRESS:-127.0.0.1}:${RABBITMQ_PORT:-5672}:5672"
       - "${ADMIN_BIND_ADDRESS}:${RABBITMQ_MGMT_PORT}:15672"
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "ping"]
@@ -74,6 +83,7 @@ services:
 
   # ============ RustFS ============
   rustfs:
+    profiles: ["rustfs"]
     image: rustfs/rustfs:1.0.0-rc.2
     container_name: cict-rustfs
     restart: unless-stopped
@@ -102,6 +112,7 @@ services:
 
   # ============ CICT 后端 ============
   cict:
+    profiles: ["app"]
     build:
       context: ./cict
       dockerfile: Dockerfile
@@ -119,6 +130,12 @@ services:
       RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS}
       RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY}
       RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY}
+      MARIADB_DATABASE: ${MARIADB_DATABASE:-cict}
+      # 库和队列在别的机器上时改成对方 IP 与对外端口；本机默认走 compose 服务名和容器端口
+      CICT_DB_HOST: ${CICT_DB_HOST:-mariadb}
+      CICT_DB_PORT: ${CICT_DB_PORT:-3306}
+      CICT_MQ_HOST: ${CICT_MQ_HOST:-rabbitmq}
+      CICT_MQ_PORT: ${CICT_MQ_PORT:-5672}
       # 预签 URL 的 S3 对外地址（浏览器直传用），留空回退容器内地址；见 .env.example
       CICT_PUBLIC_S3_ENDPOINT: ${CICT_PUBLIC_S3_ENDPOINT:-http://rustfs:9000}
     volumes:
@@ -130,19 +147,24 @@ services:
       # （nginx 的 /api/ 反代仍是统一入口）；对外开放，生产环境建议防火墙限制来源
       - "${CICT_PORT}:9090"
     depends_on:
+      # required: false：对方 profile 没开时不当成缺失（Compose 2.20+）
       mariadb:
         condition: service_healthy
+        required: false
       redis:
         condition: service_healthy
       rabbitmq:
         condition: service_healthy
+        required: false
       rustfs:
         condition: service_started
+        required: false
     networks:
       - cict-net
 
   # ============ Nginx ============
   nginx:
+    profiles: ["app"]
     image: nginx:1.28.3
     container_name: cict-nginx
     restart: unless-stopped
@@ -154,8 +176,11 @@ services:
     ports:
       - "${NGINX_PORT}:80"
     depends_on:
-      - cict
-      - rustfs
+      cict:
+        condition: service_started
+      rustfs:
+        condition: service_started
+        required: false
     networks:
       - cict-net
 
