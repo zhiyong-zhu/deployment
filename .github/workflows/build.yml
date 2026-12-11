@@ -65,6 +65,8 @@ jobs:
           test "$MODE" = "online"
           kill "$GUI_PID"
           grep -q "模式: online" /tmp/gui.log
+      - name: 数据导入导出测试
+        run: python3 deploy/gui/test_data_transfer.py
 
   build:
     name: 构建便携安装器
