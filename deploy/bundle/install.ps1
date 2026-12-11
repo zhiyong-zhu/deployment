@@ -45,19 +45,20 @@ function Show-Usage {
     'CICT Windows 一键部署（Docker Desktop，仅本机开发/演示）'
     ''
     '双击 install.cmd'
-    '  若 install.cmd 同目录只有一个 JAR 和一个前端 zip，会直接使用它们。'
-    '  第一次没有产物时会弹出文件选择框。'
+    '  不带 JAR/zip 时只装 Docker 依赖环境（MariaDB/Redis/RabbitMQ/RustFS）。'
+    '  若同目录只有一个 JAR 和一个前端 zip，会直接使用它们做完整部署。'
     ''
-    '把后端 JAR 和前端 zip 拖到 install.cmd 上'
+    '把后端 JAR 和前端 zip 拖到 install.cmd 上（完整部署）'
     ''
     '命令行（在 deploy\bundle 目录）:'
+    '  install.cmd'
     '  install.cmd -AppJar D:\pkg\cict.jar -Frontend D:\pkg\dist.zip -Tag 2.1.2'
     '  install.cmd --app-jar D:\pkg\cict.jar --frontend D:\pkg\dist.zip --tag 2.1.2'
     ''
     '选项:'
-    '  -AppJar PATH       后端 JAR。升级时可不传，沿用部署目录里的 app.jar'
-    '  -Frontend PATH     前端 zip 或含 index.html 的目录。可不传，沿用已部署的页面'
-    '  -Tag VERSION       镜像版本号，每次发后端必须换新值，例如 2.1.2'
+    '  -AppJar PATH       后端 JAR。可不传：只装依赖环境，或沿用部署目录里的 app.jar'
+    '  -Frontend PATH     前端 zip 或含 index.html 的目录。可不传'
+    '  -Tag VERSION       镜像版本号，带 -AppJar 时必须；每次发后端换新值，例如 2.1.2'
     '  -TargetDir DIR     部署目录。默认 C:\cict-docker；写不了则用用户目录。'
     '                     成功过后会记住路径，下次不带本参数就沿用'
     '  -ForceEnv          丢掉现有 .env，重新生成随机密码（旧数据卷里的密码不会变）'
@@ -928,16 +929,8 @@ if (-not $AppJar) {
   if ($jars.Count -eq 1) {
     $AppJar = $jars[0].FullName
     Log "使用同目录 JAR: $AppJar"
-  } elseif ($jars.Count -gt 1 -and -not $existingJar) {
-    Log "同目录有多个 JAR，请选择要部署的一个"
-  }
-}
-if (-not $AppJar -and -not $existingJar) {
-  if (Test-UserInteractive) {
-    $AppJar = Select-PathInteractive '选择 CICT 后端 JAR' 'JAR (*.jar)|*.jar|所有文件 (*.*)|*.*' '后端 JAR 完整路径'
-  }
-  if (-not $AppJar) {
-    Die "缺少后端 JAR。把 jar 和前端 zip 拖到 install.cmd 上，或执行 -AppJar <jar> -Frontend <zip> -Tag <版本>"
+  } elseif ($jars.Count -gt 1) {
+    Log "同目录有多个 JAR，本次不自动选用；需要后端时请用 -AppJar 指定"
   }
 }
 if ($AppJar) {
@@ -951,15 +944,9 @@ if (-not $Frontend) {
   if ($zips.Count -eq 1) {
     $Frontend = $zips[0].FullName
     Log "使用同目录前端包: $Frontend"
-  } elseif ($zips.Count -gt 1 -and -not $existingHtml) {
-    Log "同目录有多个 zip，请选择前端包"
+  } elseif ($zips.Count -gt 1) {
+    Log "同目录有多个 zip，本次不自动选用；需要前端时请用 -Frontend 指定"
   }
-}
-if (-not $Frontend -and -not $existingHtml) {
-  if (Test-UserInteractive) {
-    $Frontend = Select-PathInteractive '选择前端 zip' 'ZIP (*.zip)|*.zip|所有文件 (*.*)|*.*' '前端 zip 或目录的完整路径'
-  }
-  if (-not $Frontend) { Die "缺少前端产物。请传入 -Frontend <zip或目录>" }
 }
 if ($Frontend) {
   $Frontend = [System.IO.Path]::GetFullPath($Frontend)
@@ -976,13 +963,27 @@ if ($AppJar) {
   $Tag = Get-EnvValue (Join-Path $TargetDir '.env') 'CICT_IMAGE_TAG'
   if ($Tag -like '*__*') { $Tag = '' }
   if (-not (Test-ValidTag $Tag)) {
-    Die "这次没有新的 JAR。已有部署缺少 CICT_IMAGE_TAG，请用 -Tag 指定版本"
+    $Tag = 'pending'
+    Log "未提供后端 JAR，CICT_IMAGE_TAG 暂用 pending；补 JAR 时请带 -AppJar -Tag 重跑"
+  } else {
+    Log "未提供新 JAR，沿用版本 $Tag"
   }
-  Log "未提供新 JAR，沿用版本 $Tag"
 }
 
-if ($AppJar) { Log "后端 JAR: $AppJar" } else { Log "后端 JAR: 沿用 $TargetDir\cict\app.jar" }
-if ($Frontend) { Log "前端: $Frontend" } else { Log "前端: 沿用 $TargetDir\nginx\html" }
+if ($AppJar) {
+  Log "后端 JAR: $AppJar"
+} elseif ($existingJar) {
+  Log "后端 JAR: 沿用 $TargetDir\cict\app.jar"
+} else {
+  Log "后端 JAR: 无（本次只装依赖环境）"
+}
+if ($Frontend) {
+  Log "前端: $Frontend"
+} elseif ($existingHtml) {
+  Log "前端: 沿用 $TargetDir\nginx\html"
+} else {
+  Log "前端: 无（可稍后用 -Frontend 补）"
+}
 Log "版本标签: $Tag"
 
 $item = Get-Item -LiteralPath $TargetDir
@@ -1159,28 +1160,54 @@ Protect-EnvFile $script:EnvPath
 # ===== 4. 拉镜像、构建、启动 =====
 $plan = Get-MirrorPlan $RegistryMirror
 $images = Get-ImageList (Join-Path $TargetDir 'docker-compose.yml') (Join-Path $TargetDir 'cict\Dockerfile')
-$names = @('cict-mariadb', 'cict-redis', 'cict-rabbitmq', 'cict-rustfs', 'cict-app', 'cict-nginx')
 $backendImage = "cict/backend:$Tag"
+$haveBackend = $false
+if ($AppJar) {
+  $haveBackend = $true
+} elseif ((Test-Path -LiteralPath (Join-Path $TargetDir 'cict\app.jar')) -and (Test-LocalImage $backendImage)) {
+  $haveBackend = $true
+} elseif (Test-Path -LiteralPath (Join-Path $TargetDir 'cict\app.jar')) {
+  Log "有 app.jar 但无镜像 $backendImage，本次只拉起依赖服务；补后端请带 -AppJar -Tag 重跑"
+} else {
+  Log "未提供后端 JAR，本次只安装依赖服务（MariaDB/Redis/RabbitMQ/RustFS）"
+}
+$names = New-Object 'System.Collections.Generic.List[string]'
+foreach ($n in @('cict-mariadb', 'cict-redis', 'cict-rabbitmq', 'cict-rustfs')) { [void]$names.Add($n) }
+if ($haveBackend) {
+  [void]$names.Add('cict-app')
+  [void]$names.Add('cict-nginx')
+}
 
 Push-Location -LiteralPath $TargetDir
 try {
   Invoke-ComposeChecked @('config', '--quiet') 'Compose 配置校验失败，请查看上方输出'
+  # 只装环境时不必拉后端基础镜像；有 JAR 时再拉全部（含 Dockerfile 的 FROM）
   foreach ($img in $images) {
+    if (-not $AppJar -and $img -notmatch '^(mariadb|redis|rabbitmq|nginx|rustfs/)') { continue }
+    if ($img -like 'cict/backend:*') { continue }
     Pull-WithFallback $img $plan.Mirrors ([bool]$plan.HubOk)
   }
   Invoke-ComposeChecked @('run', '--rm', '--no-deps', 'nginx', 'nginx', '-t') 'Nginx 配置语法检查失败'
   if ($AppJar) {
+    $baseFrom = ''
+    foreach ($line in [System.IO.File]::ReadAllLines((Join-Path $TargetDir 'cict\Dockerfile'))) {
+      if ($line -match '^\s*FROM\s+(\S+)') { $baseFrom = $Matches[1]; break }
+    }
+    if ($baseFrom) { Pull-WithFallback $baseFrom $plan.Mirrors ([bool]$plan.HubOk) }
     Log "构建后端镜像 $backendImage ..."
     Invoke-ComposeChecked @('build', 'cict') '后端镜像构建失败，请查看上方输出'
-  } elseif (-not (Test-LocalImage $backendImage)) {
-    Die "本机没有镜像 $backendImage，且未提供 JAR，无法启动后端"
-  } else {
+  } elseif ($haveBackend) {
     Log "未更换 JAR，沿用镜像 $backendImage"
   }
 
-  Log "启动全部服务 ..."
-  Invoke-ComposeChecked @('up', '-d') 'docker compose up 失败。常见原因是端口被占用，或 Docker Desktop 内存不够'
-  Invoke-ComposeChecked @('up', '-d', '--force-recreate', 'nginx') '重建 nginx 失败'
+  if ($haveBackend) {
+    Log "启动全部服务 ..."
+    Invoke-ComposeChecked @('up', '-d') 'docker compose up 失败。常见原因是端口被占用，或 Docker Desktop 内存不够'
+    Invoke-ComposeChecked @('up', '-d', '--force-recreate', 'nginx') '重建 nginx 失败'
+  } else {
+    Log "启动依赖服务（mariadb redis rabbitmq rustfs）..."
+    Invoke-ComposeChecked @('up', '-d', 'mariadb', 'redis', 'rabbitmq', 'rustfs') '启动依赖服务失败。常见原因是端口被占用，或 Docker Desktop 内存不够'
+  }
 
   Log "等待服务就绪（最多 5 分钟）..."
   $ready = $false
@@ -1202,7 +1229,7 @@ try {
       $health = Get-Inspect $name '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}'
       if ($health -ne 'healthy') { $ok = $false }
     }
-    if ($ok -and -not (Test-AppPort)) { $ok = $false }
+    if ($haveBackend -and $ok -and -not (Test-AppPort)) { $ok = $false }
     if ($ok) { $ready = $true; break }
     if ($n % 3 -eq 0) { Log "仍在等待服务就绪（已等待 $($n * 5) 秒）..." }
     Start-Sleep -Seconds 5
@@ -1214,11 +1241,11 @@ try {
   $ErrorActionPreference = $prev
 
   if ($failFast) {
-    Write-UnreadyLogs $names
+    Write-UnreadyLogs $names.ToArray()
     Die "服务处于重启循环: $failFast ，详见上方日志"
   }
   if (-not $ready) {
-    Write-UnreadyLogs $names
+    Write-UnreadyLogs $names.ToArray()
     Die "部分服务未在 5 分钟内就绪，详见上方日志"
   }
 
@@ -1297,39 +1324,59 @@ $lan = Get-LanIPv4
 $lanText = '未检测到局域网 IPv4'
 if ($lan) { $lanText = Format-HttpUrl $lan $nginxPort }
 
-$banner = @(
-  ''
-  '==================== CICT 安装完成（Docker Desktop） ===================='
-  "本机访问      : $localUrl"
-  "局域网访问    : $lanText"
-  "后端 API      : http://127.0.0.1:${cictPort}"
-  "数据库        : 127.0.0.1:${mariaPort}    账号密码见 .env 的 MARIADB_USER / MARIADB_PASSWORD"
-  "RustFS 控制台 : http://127.0.0.1:${rustfsConsole}"
-  "RabbitMQ 管理 : http://127.0.0.1:${rabbitPort}    账号 cict_admin，密码见 .env 的 RABBITMQ_ADMIN_PASSWORD"
-  "密码文件      : $($script:EnvPath)"
-  "部署目录      : $TargetDir"
-  "后端镜像      : $backendImage"
-  "安装报告      : $($script:Report)"
-  ''
-  '这是本机开发/演示部署。数据落在 Docker Desktop 的 WSL2 磁盘里，不要拿它当生产环境。'
-  '生产环境请在 Ubuntu 上使用 install.sh。'
-  '若 Windows 防火墙弹出提示，允许专用网络后，局域网才能打开上面的地址。'
-  '用局域网 IP 打开页面时，把 .env 的 CICT_PUBLIC_S3_ENDPOINT 改成同一个地址，浏览器上传才签得过。'
-  ''
-  '常用命令（先 cd 到部署目录）:'
-  '  docker compose ps'
-  '  docker compose logs -f cict'
-  '  docker compose restart cict'
-  ''
-  '升级: 把新的 JAR / 前端 zip 放到 install.cmd 旁边再运行一次，或带 -AppJar -Frontend -Tag 重跑。'
-  '已有 .env 和 data 会保留。换后端时 -Tag 必须是新版本号。'
-  '======================================================================'
-)
+if ($haveBackend) {
+  $banner = @(
+    ''
+    '==================== CICT 安装完成（Docker Desktop） ===================='
+    "本机访问      : $localUrl"
+    "局域网访问    : $lanText"
+    "后端 API      : http://127.0.0.1:${cictPort}"
+    "数据库        : 127.0.0.1:${mariaPort}    账号密码见 .env 的 MARIADB_USER / MARIADB_PASSWORD"
+    "RustFS 控制台 : http://127.0.0.1:${rustfsConsole}"
+    "RabbitMQ 管理 : http://127.0.0.1:${rabbitPort}    账号 cict_admin，密码见 .env 的 RABBITMQ_ADMIN_PASSWORD"
+    "密码文件      : $($script:EnvPath)"
+    "部署目录      : $TargetDir"
+    "后端镜像      : $backendImage"
+    "安装报告      : $($script:Report)"
+    ''
+    '这是本机开发/演示部署。数据落在 Docker Desktop 的 WSL2 磁盘里，不要拿它当生产环境。'
+    '生产环境请在 Ubuntu 上使用 install.sh。'
+    '若 Windows 防火墙弹出提示，允许专用网络后，局域网才能打开上面的地址。'
+    '用局域网 IP 打开页面时，把 .env 的 CICT_PUBLIC_S3_ENDPOINT 改成同一个地址，浏览器上传才签得过。'
+    ''
+    '常用命令（先 cd 到部署目录）:'
+    '  docker compose ps'
+    '  docker compose logs -f cict'
+    '  docker compose restart cict'
+    ''
+    '升级: 把新的 JAR / 前端 zip 放到 install.cmd 旁边再运行一次，或带 -AppJar -Frontend -Tag 重跑。'
+    '已有 .env 和 data 会保留。换后端时 -Tag 必须是新版本号。'
+    '======================================================================'
+  )
+} else {
+  $banner = @(
+    ''
+    '==================== 依赖环境已就绪（Docker Desktop） ===================='
+    '本次未部署后端/前端（未提供 JAR，或没有可用的后端镜像）。'
+    '已启动       : MariaDB / Redis / RabbitMQ / RustFS'
+    "部署目录     : $TargetDir"
+    "密码文件     : $($script:EnvPath)"
+    "数据库       : 127.0.0.1:${mariaPort}"
+    "RustFS 控制台: http://127.0.0.1:${rustfsConsole}"
+    "RabbitMQ 管理: http://127.0.0.1:${rabbitPort}"
+    "安装报告     : $($script:Report)"
+    ''
+    '下一步补应用包（会保留本次 .env 与 data）:'
+    '  install.cmd -AppJar D:\pkg\cict.jar -Frontend D:\pkg\dist.zip -Tag 2.1.2'
+    '或把 JAR 与前端 zip 放到 install.cmd 同目录后双击。'
+    '======================================================================'
+  )
+}
 Write-Host ($banner -join "`r`n")
 foreach ($line in $banner) { Add-ReportLine $line }
 Log '安装完成。'
 
-if (-not $NoBrowser) {
+if ($haveBackend -and -not $NoBrowser) {
   try { Start-Process $localUrl } catch { Log "未能打开浏览器，请手动访问 $localUrl" }
 }
 exit 0

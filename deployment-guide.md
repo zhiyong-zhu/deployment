@@ -142,13 +142,16 @@ Docker 主机不限于虚拟机：**实体 Ubuntu 服务器、云主机与虚拟
 
 ```bash
 cd deploy
+# 可先只装环境（Docker + MariaDB/Redis/RabbitMQ/RustFS），应用包以后再补
+sudo ./bundle/install.sh --online
+# 或带上产物一次装完
 sudo ./bundle/install.sh --online \
   --app-jar /path/to/cict-dist-2.1.2.jar \
   --frontend /path/to/dist.zip \
   --tag 2.1.2
 ```
 
-脚本与第 4 章离线安装是**同一个 `install.sh`**：`--online` 模式自动从 Docker 官方 apt 源安装 Docker Engine（3.5）、配置日志轮转（3.6）、拉取官方镜像并构建后端镜像（3.8），其余步骤（生成随机密码 `.env`、`compose up`、健康等待、RabbitMQ 管理账号、验收报告）与离线安装完全一致。
+脚本与第 4 章离线安装是**同一个 `install.sh`**：`--online` 模式自动从 Docker 官方 apt 源安装 Docker Engine（3.5）、配置日志轮转（3.6）、拉取官方镜像；提供 `--app-jar` 时再构建后端镜像（3.8）并启动全部服务。不提供 JAR 时只启动依赖服务。其余步骤（生成随机密码 `.env`、健康等待、RabbitMQ 管理账号、验收报告）与离线安装一致。
 
 - 幂等：重复执行保留 `.env` 密码与 `data/` 数据，因此**日常升级 = 重跑本命令并换新 tag**（版本号必须唯一），详见附录 A.3
 - 部署路径记忆：安装成功后把部署目录、安装模式与镜像版本记录到 `/etc/cict-docker/deploy.env`；之后升级不带 `--target-dir` 时自动沿用上次部署路径（记录目录仍有部署文件才复用），避免换目录执行后落到全新空部署、与存量数据分离。Web 部署向导的"部署目录"默认值同样读取该记录

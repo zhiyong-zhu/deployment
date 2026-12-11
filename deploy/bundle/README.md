@@ -4,10 +4,11 @@
 
 | 模式 | 命令 | 执行位置 | 行为 |
 |------|------|---------|------|
-| 在线 | `sudo ./install.sh --online --app-jar <jar> --frontend <zip或目录> --tag <版本>` | 仓库 `deploy/bundle/` 下 | 从 Docker 官方 apt 源装 Docker Engine，在线拉取官方镜像并构建后端镜像 |
+| 在线（仅环境） | `sudo ./install.sh --online` | 仓库 `deploy/bundle/` 下 | 装 Docker Engine、拉官方镜像、只启动 MariaDB/Redis/RabbitMQ/RustFS |
+| 在线（完整） | `sudo ./install.sh --online --app-jar <jar> --frontend <zip或目录> --tag <版本>` | 同上 | 在上一行基础上构建后端并启动全部服务；jar/zip 也可稍后补上再重跑 |
 | 离线 | `sudo ./install.sh` | `build-bundle.sh` 产物的解压目录内 | 校验 manifest → 离线装 Docker Engine（本地 deb 仓库）→ 加载镜像 tar |
 
-两种模式共用的后续步骤：同步项目文件到部署目录 → 生成随机密码 `.env`（600 权限）→ `compose up -d` → 健康等待 → 创建 RabbitMQ 管理账号 → 输出验收报告。脚本幂等：保留 `.env` 与数据卷，重跑即升级。
+两种模式共用的后续步骤：同步项目文件到部署目录 → 生成随机密码 `.env`（600 权限）→ `compose up -d`（或缺应用包时只起依赖服务）→ 健康等待 → 创建 RabbitMQ 管理账号 → 输出验收报告。脚本幂等：保留 `.env` 与数据卷，重跑即升级。
 
 ## Windows 本机（Docker Desktop，仅开发/演示）
 
@@ -19,7 +20,7 @@ install.cmd
 install.cmd -AppJar D:\pkg\cict.jar -Frontend D:\pkg\dist.zip -Tag 2.1.2
 ```
 
-也可以把 JAR 和前端 zip 拖到 `install.cmd` 上。同目录如果只有一个 `.jar` 和一个 `.zip`，双击时会直接用它们。参数名同时接受 `-AppJar` 和 `--app-jar`。
+不带 JAR/zip 时只装依赖环境；也可以把 JAR 和前端 zip 拖到 `install.cmd` 上做完整部署。同目录如果只有一个 `.jar` 和一个 `.zip`，双击时会直接用它们。参数名同时接受 `-AppJar` 和 `--app-jar`。
 
 - 默认目录 `C:\cict-docker`（写不了就落到用户目录）。成功后记在 `%LOCALAPPDATA%\cict-docker\deploy.env`，下次不带 `-TargetDir` 会沿用
 - 重跑保留 `.env` 和 `data\`。换后端时 `-Tag` 必须是新版本号

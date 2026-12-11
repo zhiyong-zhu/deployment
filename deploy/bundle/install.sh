@@ -29,6 +29,7 @@ usage() {
   sudo ./install.sh [选项]
 
 用法（在线）: 在仓库 deploy/bundle/ 目录下执行
+  sudo ./install.sh --online [选项]
   sudo ./install.sh --online --app-jar <jar> --frontend <zip或目录> --tag <唯一版本号> [选项]
 
 选项:
@@ -38,7 +39,8 @@ usage() {
                      /etc/cict-docker/deploy.env 记录的上次部署路径）
   --skip-engine     已安装 Docker 时跳过 Docker Engine 安装（离线模式跳过离线包安装，在线模式跳过官方源安装）
   --force-env       丢弃现有 .env 并重新生成随机密码（会与已有数据卷中的旧密码不一致，慎用）
-  --online          在线模式，需提供 --app-jar 和/或 --frontend（首次安装两者都要，升级可独立）
+  --online          在线模式。--app-jar / --frontend 均可选：都不提供时只装 Docker 与依赖服务
+                    （MariaDB/Redis/RabbitMQ/RustFS）；补应用包后带参数重跑即可
   --docker-apt-mirror BASE  指定 Docker apt 源基地址（如 https://mirrors.aliyun.com/docker-ce）。
                            默认自动探测：官方 → 阿里云 → 中科大 → 清华，用第一个可达的源
   --registry-mirror URL    Docker 镜像加速器，可多次传入。默认自动探测：Docker Hub 直连可用则
@@ -152,9 +154,9 @@ if [[ "$ONLINE" -eq 1 ]]; then
   [[ -f "$DEPLOY_DIR/docker-compose.yml" ]] || die "未找到部署文件目录（应在 deploy/bundle/ 下执行）"
   [[ -f "$DEPLOY_DIR/.env.example" ]] || die "缺少 $DEPLOY_DIR/.env.example"
   SRC="$DEPLOY_DIR"
-  # --console-only 不部署应用，跳过产物校验；--app-jar 与 --frontend 各自可选
+  # --console-only 不部署应用，跳过产物校验；--app-jar 与 --frontend 各自可选，
+  # 都不提供时只装 Docker 与依赖服务（见第 6 步 HAVE_BACKEND）
   if [[ "$CONSOLE_ONLY" -eq 0 ]]; then
-    [[ -n "$APP_JAR" || -n "$FRONTEND" ]] || { usage >&2; die "在线模式必须提供 --app-jar 和/或 --frontend（首次安装两者都要）"; }
     [[ -z "$APP_JAR" || -f "$APP_JAR" ]] || die "JAR 文件不存在: $APP_JAR"
     [[ -z "$FRONTEND" || -e "$FRONTEND" ]] || die "前端产物不存在: $FRONTEND"
     if [[ -n "$APP_JAR" ]]; then
@@ -430,12 +432,15 @@ if [[ "$ONLINE" -eq 1 ]]; then
       die "前端产物中找不到 index.html: $FRONTEND"
     fi
   fi
-  # 只升级前端时不换镜像 tag：沿用现有 .env 的 CICT_IMAGE_TAG
+  # 有 JAR 用本次 --tag；否则沿用已有 .env；都没有则用 pending（仅装依赖环境）
   if [[ -n "$APP_JAR" ]]; then
     BUNDLE_TAG="$TAG"
   else
     BUNDLE_TAG="$(grep -E '^CICT_IMAGE_TAG=' "$TARGET_DIR/.env" 2>/dev/null | cut -d= -f2 || true)"
-    [[ -n "$BUNDLE_TAG" ]] || die "只升级前端需要已有部署（读取现有 .env 的 CICT_IMAGE_TAG 失败）"
+    if [[ -z "$BUNDLE_TAG" || "$BUNDLE_TAG" == *__* ]]; then
+      BUNDLE_TAG="pending"
+      log "未提供后端 JAR，CICT_IMAGE_TAG 暂用 pending；补 JAR 时请带 --app-jar --tag 重跑"
+    fi
   fi
 else
   SRC="$SCRIPT_DIR/project"
@@ -544,14 +549,27 @@ cd "$TARGET_DIR"
 log "校验 Compose 配置..."
 docker compose config --quiet
 
-# 在线模式仅在升级后端（提供 --app-jar）时才需要拉取基础镜像并重新构建；
-# 只升级前端不动镜像（离线模式镜像已在第 2 步 docker load 载入）
-if [[ "$ONLINE" -eq 1 && -n "$APP_JAR" ]]; then
+# 是否具备后端（有 JAR 可构建，或已有 app.jar + 对应镜像）。不具备时只拉起依赖服务。
+HAVE_BACKEND=0
+if [[ "$ONLINE" -eq 0 ]]; then
+  HAVE_BACKEND=1
+elif [[ -n "$APP_JAR" ]]; then
+  HAVE_BACKEND=1
+elif [[ -f "$TARGET_DIR/cict/app.jar" ]] \
+     && docker image inspect "cict/backend:$BUNDLE_TAG" >/dev/null 2>&1; then
+  HAVE_BACKEND=1
+elif [[ -f "$TARGET_DIR/cict/app.jar" ]]; then
+  log "有 app.jar 但无镜像 cict/backend:$BUNDLE_TAG，本次只拉起依赖服务；补后端请带 --app-jar --tag 重跑"
+else
+  log "未提供后端 JAR，本次只安装 Docker 与依赖服务（MariaDB/Redis/RabbitMQ/RustFS）"
+fi
+
+# 在线模式：始终拉取官方依赖镜像；提供 --app-jar 时再拉基础镜像并构建后端。
+# 离线模式镜像已在第 2 步 docker load 载入。
+if [[ "$ONLINE" -eq 1 ]]; then
   # 镜像拉取直接消费 Docker API 的 NDJSON 进度流。不能靠 docker pull 的输出做进度：
-  # 非 TTY 下它只打印层状态变化、不输出逐层百分比（管道过滤器无从聚合，纯静默时慢速
-  # 拉取全程无反馈）；且镜像源连接挂死时 docker 会无限等待。改为：每 10 秒聚合输出一行
-  # 真实进度；--speed-limit/--speed-time 在持续近零吞吐时中断本次拉取，配合最多 3 次
-  # 重试自动逃离卡死的连接（已完成的层在 daemon 内容库有缓存，重试只补缺失部分）。
+  # 非 TTY 下它只打印层状态变化、不输出逐层百分比；且镜像源连接挂死时 docker 会无限等待。
+  # 改为：每 10 秒聚合输出一行真实进度；近零吞吐时中断并最多重试 3 次。
   PULL_PARSER="$(mktemp /tmp/pull-parser.XXXXXX.py)"
   cat >"$PULL_PARSER" <<'PYEOF'
 import json, sys, time
@@ -601,57 +619,63 @@ PYEOF
     done
     return 1
   }
-  BASE_IMAGE="$(sed -n 's/^FROM[[:space:]]\{1,\}\([^[:space:]]\{1,\}\).*/\1/p' "$TARGET_DIR/cict/Dockerfile" | head -1)"
-  if [[ -n "$BASE_IMAGE" ]]; then
-    log "拉取后端基础镜像 $BASE_IMAGE ..."
-    docker_pull_progress "$BASE_IMAGE" \
-      || die "拉取基础镜像 $BASE_IMAGE 失败（已重试 3 次），可重跑安装器继续（已下载的层不会重复下载）"
-  fi
-  # 官方镜像逐个经同一通道拉取（排除本地构建的 cict/backend）
   mapfile -t OFFICIAL_IMAGES < <(docker compose config --images | grep -v '^cict/backend' || true)
   log "拉取官方镜像 ${OFFICIAL_IMAGES[*]-（无）} ..."
   for img in "${OFFICIAL_IMAGES[@]}"; do
     docker_pull_progress "$img" || die "拉取 $img 失败（已重试 3 次），可重跑安装器继续"
   done
-  # 构建输出整体落盘避免 buildkit 逐行进度刷屏，另起心跳每 15 秒报告一次最近进度
-  BUILD_LOG="$(mktemp /tmp/cict-build.XXXXXX)"
-  log "构建后端镜像 cict/backend:$BUNDLE_TAG ..."
-  docker compose build cict >"$BUILD_LOG" 2>&1 &
-  BUILD_PID=$!
-  ELAPSED=0
-  while kill -0 "$BUILD_PID" 2>/dev/null; do
-    sleep 15
-    ELAPSED=$((ELAPSED + 15))
-    LAST_PROGRESS="$(grep -oE '[0-9.]+[kMG]?B */ *[0-9.]+[kMG]?B' "$BUILD_LOG" 2>/dev/null | tail -1 || true)"
-    if [[ -n "$LAST_PROGRESS" ]]; then
-      log "构建进行中 ${ELAPSED}s（最近下载进度: $LAST_PROGRESS）"
-    else
-      log "构建进行中 ${ELAPSED}s ..."
+  if [[ -n "$APP_JAR" ]]; then
+    BASE_IMAGE="$(sed -n 's/^FROM[[:space:]]\{1,\}\([^[:space:]]\{1,\}\).*/\1/p' "$TARGET_DIR/cict/Dockerfile" | head -1)"
+    if [[ -n "$BASE_IMAGE" ]]; then
+      log "拉取后端基础镜像 $BASE_IMAGE ..."
+      docker_pull_progress "$BASE_IMAGE" \
+        || die "拉取基础镜像 $BASE_IMAGE 失败（已重试 3 次），可重跑安装器继续（已下载的层不会重复下载）"
     fi
-  done
-  if ! wait "$BUILD_PID"; then
-    tail -n 40 "$BUILD_LOG" || true
-    die "后端镜像构建失败，完整日志: $BUILD_LOG"
+    BUILD_LOG="$(mktemp /tmp/cict-build.XXXXXX)"
+    log "构建后端镜像 cict/backend:$BUNDLE_TAG ..."
+    docker compose build cict >"$BUILD_LOG" 2>&1 &
+    BUILD_PID=$!
+    ELAPSED=0
+    while kill -0 "$BUILD_PID" 2>/dev/null; do
+      sleep 15
+      ELAPSED=$((ELAPSED + 15))
+      LAST_PROGRESS="$(grep -oE '[0-9.]+[kMG]?B */ *[0-9.]+[kMG]?B' "$BUILD_LOG" 2>/dev/null | tail -1 || true)"
+      if [[ -n "$LAST_PROGRESS" ]]; then
+        log "构建进行中 ${ELAPSED}s（最近下载进度: $LAST_PROGRESS）"
+      else
+        log "构建进行中 ${ELAPSED}s ..."
+      fi
+    done
+    if ! wait "$BUILD_PID"; then
+      tail -n 40 "$BUILD_LOG" || true
+      die "后端镜像构建失败，完整日志: $BUILD_LOG"
+    fi
+    log "后端镜像构建完成（约 ${ELAPSED}s，日志: $BUILD_LOG）"
   fi
-  log "后端镜像构建完成（约 ${ELAPSED}s，日志: $BUILD_LOG）"
 fi
 
-# 离线模式镜像已在第 2 步 docker load 载入，在线模式刚拉取完成
 log "校验 Nginx 语法..."
 docker compose run --rm --no-deps nginx nginx -t
 
-log "启动全部服务..."
-docker compose up -d
-# conf.d 是目录 bind mount，其内容更新不会触发 compose 重建容器：
-# 显式强制重建 nginx，确保加载的是本轮刚同步的配置而非残留旧配置
-docker compose up -d --force-recreate nginx
+WAIT_NAMES=(cict-mariadb cict-redis cict-rabbitmq cict-rustfs)
+if [[ "$HAVE_BACKEND" -eq 1 ]]; then
+  log "启动全部服务..."
+  docker compose up -d
+  # conf.d 是目录 bind mount，其内容更新不会触发 compose 重建容器：
+  # 显式强制重建 nginx，确保加载的是本轮刚同步的配置而非残留旧配置
+  docker compose up -d --force-recreate nginx
+  WAIT_NAMES+=(cict-app cict-nginx)
+else
+  log "启动依赖服务（mariadb redis rabbitmq rustfs）..."
+  docker compose up -d mariadb redis rabbitmq rustfs
+fi
 
 log "等待服务就绪..."
 READY=0
 FAIL_FAST=""
 for _ in $(seq 1 60); do
   ok=1
-  for name in cict-mariadb cict-redis cict-rabbitmq cict-rustfs cict-app cict-nginx; do
+  for name in "${WAIT_NAMES[@]}"; do
     state="$(docker inspect -f '{{.State.Status}}' "$name" 2>/dev/null || echo missing)"
     [[ "$state" = "running" ]] || ok=0
     # 重启循环 = 确定性崩溃，继续等待没有意义，快速失败
@@ -666,8 +690,8 @@ for _ in $(seq 1 60); do
   for name in cict-mariadb cict-redis cict-rabbitmq; do
     [[ "$(docker inspect -f '{{.State.Health.Status}}' "$name" 2>/dev/null || echo none)" = "healthy" ]] || ok=0
   done
-  # cict 容器无 healthcheck，用端口探测确认 Spring Boot 已真正监听 9090（容器 running ≠ 应用就绪）
-  if [[ "$ok" -eq 1 ]]; then
+  # 有后端时：cict 容器无 healthcheck，用端口探测确认 Spring Boot 已真正监听 9090
+  if [[ "$HAVE_BACKEND" -eq 1 && "$ok" -eq 1 ]]; then
     docker exec cict-app bash -c 'exec 3<>/dev/tcp/127.0.0.1/9090' 2>/dev/null || ok=0
   fi
   if [[ "$ok" -eq 1 ]]; then READY=1; break; fi
@@ -676,7 +700,7 @@ done
 docker compose ps
 if [[ "$READY" -ne 1 ]]; then
   log "以下服务未就绪，打印最近日志辅助排障："
-  for name in cict-mariadb cict-redis cict-rabbitmq cict-rustfs cict-app cict-nginx; do
+  for name in "${WAIT_NAMES[@]}"; do
     state="$(docker inspect -f '{{.State.Status}}' "$name" 2>/dev/null || echo missing)"
     health="$(docker inspect -f '{{.State.Health.Status}}' "$name" 2>/dev/null || true)"
     if [[ "$state" = "running" && ( -z "$health" || "$health" = "healthy" ) ]]; then
@@ -744,7 +768,8 @@ SERVER_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
 NGINX_PORT="$(env_val NGINX_PORT)"; NGINX_PORT="${NGINX_PORT:-80}"
 CICT_PORT_V="$(env_val CICT_PORT)"; CICT_PORT_V="${CICT_PORT_V:-9090}"
 MARIADB_PORT_V="$(env_val MARIADB_PORT)"; MARIADB_PORT_V="${MARIADB_PORT_V:-3306}"
-cat <<EOF
+if [[ "$HAVE_BACKEND" -eq 1 ]]; then
+  cat <<EOF
 
 ==================== CICT 安装完成 ====================
 访问地址      : http://${SERVER_IP:-<服务器IP>}:${NGINX_PORT}
@@ -768,4 +793,23 @@ cat <<EOF
 
 =======================================================
 EOF
+else
+  cat <<EOF
+
+==================== 依赖环境已就绪 ====================
+本次未部署后端/前端（未提供 --app-jar，或没有可用的后端镜像）。
+已启动     : MariaDB / Redis / RabbitMQ / RustFS
+部署目录   : $TARGET_DIR
+密码文件   : $TARGET_DIR/.env （权限 600，请立即备份）
+运维控制台 : http://127.0.0.1:8788/?token=${CONSOLE_TOKEN}
+              （远程先建隧道: ssh -L 8788:127.0.0.1:8788 <用户>@${SERVER_IP:-<服务器IP>}）
+数据库直连 : ${SERVER_IP:-<服务器IP>}:${MARIADB_PORT_V}
+RustFS     : http://${SERVER_IP:-<服务器IP>}:9001
+
+下一步补应用包（会保留本次 .env 与数据卷）:
+  sudo ./install.sh --online --app-jar <jar> --frontend <zip或目录> --tag <唯一版本号>
+
+=======================================================
+EOF
+fi
 log "安装完成。"
