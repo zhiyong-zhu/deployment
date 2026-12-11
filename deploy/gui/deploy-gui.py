@@ -15,6 +15,7 @@
   手动离线模式（bundle 解压目录内）: sudo python3 deploy-gui.py
   然后浏览器访问 http://127.0.0.1:8788
 """
+import importlib.util
 import hashlib
 import hmac
 import http.client
@@ -332,6 +333,36 @@ class Job:
         threading.Thread(target=run, daemon=True).start()
         return True
 
+    def start_fn(self, label, fn):
+        """在后台线程跑 fn(append)。fn 返回退出码。"""
+        with self.lock:
+            if self.running:
+                return False
+            self.running = True
+            self.exit_code = None
+            self.cmd = label
+
+        def append(line):
+            with self.lock:
+                self.lines.append(str(line))
+
+        def run():
+            try:
+                code = fn(append)
+                with self.lock:
+                    self.exit_code = 0 if code is None else int(code)
+                    self.lines.append(f"[deploy-gui] {label} 退出码: {self.exit_code}")
+            except Exception as exc:  # noqa: BLE001
+                with self.lock:
+                    self.exit_code = 1
+                    self.lines.append(f"[deploy-gui] {label} 失败: {exc}")
+            finally:
+                with self.lock:
+                    self.running = False
+
+        threading.Thread(target=run, daemon=True).start()
+        return True
+
 
 JOB = Job()
 # 数据导出/导入会停库或整目录替换，与 compose 变更互斥
@@ -375,8 +406,152 @@ SERVICES = [
 ]
 SERVICE_NAMES = {svc for svc, _, _ in SERVICES}
 
+# 直装 systemd 单元。只检查本机已经装上的单元，没装的不算故障。
+DIRECT_UNITS = (
+    ("mariadb", "mariadb", "MariaDB", 3306),
+    ("redis", "redis", "Redis", 6379),
+    ("rabbitmq", "rabbitmq-server", "RabbitMQ", 5672),
+    ("nginx", "nginx", "Nginx", 80),
+    ("rustfs", "rustfs", "RustFS", 9000),
+    ("cict", "cict", "CICT 后端", 9090),
+)
 
-def run_verify(target_dir):
+
+def _systemctl_show(unit):
+    try:
+        proc = subprocess.run(
+            ["systemctl", "show", unit, "--property=LoadState,ActiveState,UnitFileState"],
+            capture_output=True, text=True, timeout=8)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    out = {}
+    for line in (proc.stdout or "").splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            out[key] = value.strip()
+    return out
+
+
+def direct_unit_loaded(unit):
+    info = _systemctl_show(unit)
+    load = info.get("LoadState", "")
+    file_state = info.get("UnitFileState", "")
+    if load in ("", "not-found", "masked") and file_state in ("", "not-found", "masked"):
+        return False
+    return load == "loaded" or file_state not in ("", "not-found", "masked")
+
+
+def loaded_direct_units():
+    found = []
+    for key, unit, label, port in DIRECT_UNITS:
+        if direct_unit_loaded(unit):
+            info = _systemctl_show(unit)
+            found.append({
+                "key": key, "unit": unit, "label": label, "port": port,
+                "active": info.get("ActiveState", ""),
+            })
+    return found
+
+
+def _container_running(name):
+    try:
+        out = subprocess.run(
+            ["docker", "inspect", "-f", "{{.State.Status}}", name],
+            capture_output=True, text=True, timeout=8)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return out.returncode == 0 and out.stdout.strip() == "running"
+
+
+def docker_in_use(target_dir):
+    profiles = profiles_of(target_dir)
+    for service, cname, _label in SERVICES:
+        if service_enabled(profiles, service) and _container_running(cname):
+            return True
+    return False
+
+
+def active_kinds(target_dir):
+    """本机实际在跑的部署方式。没装上的那一种不参与健康检查。"""
+    kinds = set()
+    if docker_in_use(target_dir):
+        kinds.add("docker")
+    if loaded_direct_units():
+        kinds.add("direct")
+    return kinds
+
+
+def installer_root():
+    for parent in (SCRIPT_DIR, *SCRIPT_DIR.parents):
+        if (parent / "installer" / "installer_engine.py").is_file():
+            return parent / "installer"
+    return None
+
+
+def direct_sources():
+    root = installer_root()
+    offline = root / "offline" if root else None
+    build = offline / "build-offline.sh" if offline else None
+    install = offline / "install-offline.sh" if offline else None
+    return {
+        "engine": bool(root and (root / "installer_engine.py").is_file()),
+        "build": str(build) if build and build.is_file() else "",
+        "install": str(install) if install and install.is_file() else "",
+        "install_dir": str(offline) if install and install.is_file() else "",
+    }
+
+
+def direct_verify():
+    results = []
+    loaded = {item["unit"]: item for item in loaded_direct_units()}
+    if not loaded:
+        return results
+    results.append({"name": "检查方式", "ok": True, "detail": "直装 systemd（只检查已安装的单元）"})
+    for _key, unit, label, port in DIRECT_UNITS:
+        item = loaded.get(unit)
+        if not item:
+            continue
+        active = item["active"] == "active"
+        results.append({
+            "name": f"{label} ({unit}.service)",
+            "ok": active,
+            "detail": item["active"] or "未知",
+        })
+        opened = port_open(port)
+        results.append({
+            "name": f"{label} 端口 :{port}",
+            "ok": opened,
+            "detail": "已监听" if opened else "未监听",
+        })
+    if "nginx" in loaded and loaded["nginx"]["active"] == "active":
+        front = http_status("http://127.0.0.1/")
+        results.append({"name": "直装前端页面 (:80)", "ok": front == 200, "detail": f"HTTP {front}"})
+    return results
+
+
+def direct_service_rows():
+    loaded = {item["unit"]: item for item in loaded_direct_units()}
+    rows = []
+    for key, unit, label, _port in DIRECT_UNITS:
+        item = loaded.get(unit)
+        if not item:
+            rows.append({
+                "service": key, "label": label, "container": f"{unit}.service",
+                "state": "skipped", "health": "", "restarts": "", "uptime": "",
+                "ports": [], "enabled": False, "actions": False,
+            })
+            continue
+        running = item["active"] == "active"
+        rows.append({
+            "service": key, "label": label, "container": f"{unit}.service",
+            "state": "running" if running else (item["active"] or "inactive"),
+            "health": "", "restarts": "", "uptime": "", "ports": [],
+            "enabled": True, "actions": False,
+        })
+    return rows
+
+
+def _docker_verify(target_dir):
     results = []
     profiles = profiles_of(target_dir)
     for name, need_health in CONTAINERS:
@@ -417,6 +592,23 @@ def run_verify(target_dir):
         port = int(env.get("MARIADB_PORT", "3306") or "3306")
         opened = port_open(port)
         results.append({"name": f"MariaDB 直连端口 (:{port} 对外)", "ok": opened, "detail": "已监听" if opened else "未监听"})
+    return results
+
+
+def run_verify(target_dir):
+    kinds = active_kinds(target_dir)
+    results = []
+    if "docker" in kinds:
+        results.append({"name": "检查方式", "ok": True, "detail": "Docker（只检查 COMPOSE_PROFILES 里启用且已在跑的组件）"})
+        results.extend(_docker_verify(target_dir))
+    if "direct" in kinds:
+        results.extend(direct_verify())
+    if not kinds:
+        results.append({
+            "name": "部署方式",
+            "ok": False,
+            "detail": "尚未检测到正在运行的 Docker 容器或直装 systemd 单元",
+        })
     return results
 
 
@@ -513,6 +705,15 @@ def get_services(target_dir):
         except ValueError:
             continue
         port_checks.append({"name": name, "port": port, "bind": bind, "ok": port_open(port)})
+    kinds = active_kinds(target_dir)
+    if kinds == {"direct"}:
+        services = direct_service_rows()
+        port_checks = [{
+            "name": item["label"], "port": item["port"], "bind": "127.0.0.1",
+            "ok": item["active"] == "active" and port_open(item["port"]),
+        } for item in loaded_direct_units()]
+    labels = {"docker": "Docker（COMPOSE_PROFILES）", "direct": "Ubuntu 直装（systemd）", "both": "Docker 与直装都在运行", "none": "尚未安装"}
+    key = "both" if kinds == {"docker", "direct"} else (next(iter(kinds)) if kinds else "none")
     return {
         "ok": True,
         "docker": docker_version,
@@ -520,6 +721,8 @@ def get_services(target_dir):
         "target_dir": target_dir,
         "services": services,
         "port_checks": port_checks,
+        "runtime": key,
+        "runtime_label": labels[key],
     }
 
 
@@ -557,6 +760,19 @@ def get_overview(target_dir):
             urls.append({"name": "S3 预签地址", "url": s3_public, "note": "浏览器直传使用 CICT_PUBLIC_S3_ENDPOINT，不要加 /pike 路径"})
     if "rabbitmq" in profiles:
         urls.append({"name": "RabbitMQ 管理", "url": f"http://127.0.0.1:{rabbit_port}", "note": "仅本机绑定，远程走 SSH 隧道"})
+    if active_kinds(target_dir) == {"direct"}:
+        urls = [{"name": "运维控制台（本程序）", "url": f"http://127.0.0.1:{PORT}", "note": "远程先建隧道 ssh -L 8788:127.0.0.1:8788"}]
+        for item in loaded_direct_units():
+            if item["key"] == "nginx":
+                urls.insert(0, {"name": "Web 入口（直装）", "url": "http://127.0.0.1/", "note": "systemd nginx，只听本机"})
+            elif item["key"] == "cict":
+                urls.append({"name": "后端 API 直连", "url": "http://127.0.0.1:9090", "note": "systemd cict"})
+            elif item["key"] == "mariadb":
+                urls.append({"name": "MariaDB", "url": "127.0.0.1:3306", "note": "密码见 /etc/cict/secrets.env"})
+            elif item["key"] == "rustfs":
+                urls.append({"name": "RustFS", "url": "http://127.0.0.1:9000", "note": "控制台 9001，密钥见 /etc/cict/secrets.env"})
+            elif item["key"] == "rabbitmq":
+                urls.append({"name": "RabbitMQ 管理", "url": "http://127.0.0.1:15672", "note": "直装默认只听本机"})
     return {
         "ok": True,
         "console_version": CONSOLE_VERSION,
@@ -1910,7 +2126,18 @@ HTML = r"""<!DOCTYPE html>
   </div><br>
   <button class="btn orange" onclick="runInstall()">执行安装/升级</button>
   <span class="hint" id="runstate" style="display:inline;margin-left:12px"></span>
-  <div class="hint">与命令行重跑 install.sh 等价：保留已有密码与数据。本机 COMPOSE_PROFILES 含 app 时才需要 JAR 或前端；只装库和文件可以不填。</div>
+  <div class="hint">与命令行重跑 install.sh 等价：保留已有密码与数据。本机组件在②配置的 <code>COMPOSE_PROFILES</code>：mariadb、rustfs、rabbitmq、app。含 app 时才需要 JAR 或前端；只装库和文件可以不填。</div>
+ </div>
+ <div class="card"><h2>Ubuntu 直装（与上面的 Docker 拆分在同一页）</h2>
+  <div class="field" style="max-width:420px"><label>直装方式</label>
+   <select id="direct-mode" onchange="toggleDirect()">
+    <option value="online">在线：本机联网，按仓库里的 Ubuntu 24.04 直装步骤</option>
+    <option value="offline">离线：用已解压的 installer/offline 包执行 install-offline.sh</option>
+    <option value="offline-build">离线制包：在联网机器上执行 build-offline.sh</option>
+   </select></div>
+  <div class="grid" id="direct-fields"></div>
+  <button class="btn orange" onclick="runDirect()">执行直装</button>
+  <div class="hint" id="direct-hint"></div>
  </div>
  <div class="card"><h2>更新本控制台</h2>
   <div class="hint" id="upd-state">当前版本: <b id="upd-cur"></b></div>
@@ -2045,7 +2272,42 @@ async function load(){
   ['rustfs','RustFS'],['cict','CICT 后端'],['nginx','Nginx']].map(([v,l])=>
   `<option value="${v}">${l}${enabled[v]===false?'（本机未安装）':''}</option>`).join('');
  document.querySelectorAll('.needs-app').forEach(el=>{el.style.display=CFG.has_app?'':'none'});
+ toggleDirect();
  bindInputs();loadTargetFiles();loadDataKinds();refreshJob();if(!timer)startPoll();}
+function toggleDirect(){
+ const mode=$('direct-mode').value;
+ const box=$('direct-fields');
+ const hint=$('direct-hint');
+ const src=(CFG&&CFG.direct)||{};
+ if(mode==='online'){
+  box.innerHTML=field('direct_server','服务器名（写入主机标识）','cict-server',false)
+   +field('direct_jar','后端 JAR 路径（服务器上的路径，留空=只装环境）','',false)
+   +field('direct_frontend','前端路径（zip 或含 index.html 的目录，与 JAR 同时留空或同时填写）','',false);
+  hint.textContent='在线直装走仓库 installer/installer_engine.py 里的 Ubuntu 24.04 步骤。'
+   +(src.engine?' 已找到直装引擎。':' 当前目录找不到 installer/installer_engine.py。')
+   +' 密码写在 /etc/cict/secrets.env，不出现在日志里。';
+ }else if(mode==='offline'){
+  box.innerHTML=field('direct_package','离线包解压目录（里面要有 install-offline.sh）','',false)
+   +field('direct_jar','后端 JAR 路径（可选）','',false)
+   +field('direct_frontend','前端路径（可选）','',false);
+  hint.textContent='离线安装执行该目录里的 install-offline.sh。缺 JAR 或前端也会把 MariaDB、Redis、RabbitMQ、JDK、Nginx、RustFS 装完。'
+   +(src.install?(' 仓库里的脚本在 '+src.install+'，目标机要填解压后的目录。'):'');
+ }else{
+  box.innerHTML=field('direct_tag','离线包版本号','2.1.2',false)
+   +field('direct_jar','打进包里的 JAR（可选）','',false)
+   +field('direct_frontend','打进包里的前端（可选）','',false);
+  hint.textContent='离线制包执行 build-offline.sh，需要这台机器能联网。'
+   +(src.build?(' 脚本: '+src.build):' 当前找不到 build-offline.sh。');
+ }
+}
+async function runDirect(){
+ const mode=$('direct-mode').value;
+ const v=collect();
+ const body={direct_mode:mode,server_name:v.direct_server||'',package_dir:v.direct_package||'',
+  app_jar:v.direct_jar||'',frontend:v.direct_frontend||'',tag:v.direct_tag||''};
+ const r=await(await api('/api/direct',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
+ if(!r.ok)return toast('无法启动: '+r.error,false);
+ toast(r.note||'直装已启动');logFrom=0;$('joblog').textContent='';openDrawer();startPoll()}
 let DATA_KINDS=[];
 async function loadDataKinds(){
  const r=await(await api('/api/data/kinds')).json();
@@ -2187,7 +2449,8 @@ async function loadOverview(){
   `<div class="field"><label>部署目录</label><input type="text" value="${r.deploy.target_dir}" readonly></div>
    <div class="field"><label>后端镜像版本</label><input type="text" value="${r.deploy.image_tag}" readonly></div>
    <div class="field"><label>上次安装时间</label><input type="text" value="${r.deploy.last_install_at}" readonly></div>
-   <div class="field"><label>上次安装模式</label><input type="text" value="${r.deploy.mode}" readonly></div>`;
+   <div class="field"><label>上次安装模式</label><input type="text" value="${r.deploy.mode}" readonly></div>
+   <div class="field"><label>本机检查</label><input type="text" value="${r.runtime_label||''}" readonly></div>`;
  const ut=$('ov-urls').querySelector('tbody');ut.innerHTML='';
  for(const u of r.urls)ut.insertAdjacentHTML('beforeend',
   `<tr><td>${u.name}</td><td style="${MONO}"><a href="${u.url}" target="_blank">${u.url}</a></td><td>${u.note}</td></tr>`);
@@ -2199,7 +2462,7 @@ function renderServiceTables(r){
   return `<td class="st ${run?'ok':'bad'}">${run?'运行中':(s.state||missing)}</td>`};
  const tb=$('ctab')?$('ctab').querySelector('tbody'):null;if(tb){tb.innerHTML='';
   for(const s of r.services){
-   const actions=s.enabled===false?'-':`<button class="mini" onclick="svcAction('${s.service}','start')">启动</button>
+   const actions=s.enabled===false||s.actions===false?'-':`<button class="mini" onclick="svcAction('${s.service}','start')">启动</button>
      <button class="mini danger" onclick="svcAction('${s.service}','stop')">停止</button>
      <button class="mini" onclick="svcAction('${s.service}','restart')">重启</button>`;
    tb.insertAdjacentHTML('beforeend',
@@ -2250,6 +2513,156 @@ load();
 </script></body></html>"""
 
 PAGE = HTML
+
+
+DIRECT_SECRET_FILE = Path("/etc/cict/secrets.env")
+ONLINE_DIRECT_TASKS = (
+    "preflight", "repositories", "packages", "mariadb", "redis",
+    "rabbitmq", "jdk", "nginx", "rustfs", "backend", "acceptance",
+)
+
+
+def _write_secret_file(values):
+    DIRECT_SECRET_FILE.parent.mkdir(parents=True, exist_ok=True)
+    lines = [f"{key}={value}" for key, value in values.items()]
+    DIRECT_SECRET_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.chmod(DIRECT_SECRET_FILE, 0o600)
+
+
+def _direct_secrets():
+    """沿用已有 /etc/cict/secrets.env；没有则生成一份，不把密码写进任务日志。"""
+    if DIRECT_SECRET_FILE.is_file():
+        saved = parse_env(DIRECT_SECRET_FILE.read_text(encoding="utf-8"))
+        needed = ("DB_PASSWORD", "RABBIT_PASSWORD", "RABBIT_ADMIN_PASSWORD",
+                  "RUSTFS_ACCESS_KEY", "RUSTFS_SECRET")
+        if all(saved.get(key) for key in needed):
+            return saved, False
+    created = {
+        "DB_PASSWORD": secrets.token_hex(24),
+        "RABBIT_PASSWORD": secrets.token_hex(24),
+        "RABBIT_ADMIN_PASSWORD": secrets.token_hex(24),
+        "RUSTFS_ACCESS_KEY": secrets.token_hex(8),
+        "RUSTFS_SECRET": secrets.token_hex(24),
+    }
+    _write_secret_file(created)
+    return created, True
+
+
+def _run_online_direct(append, server_name, jar_path, frontend_path):
+    root = installer_root()
+    if root is None:
+        append("找不到 installer/installer_engine.py。请在仓库里打开运维页，或把 installer 目录放在控制台能找到的位置。")
+        return 1
+    spec = importlib.util.spec_from_file_location("cict_installer_engine", root / "installer_engine.py")
+    installer_engine = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(installer_engine)
+
+    secret_values, created = _direct_secrets()
+    append("密码文件: /etc/cict/secrets.env" + ("（本次新建）" if created else "（沿用已有）"))
+    payload = {
+        "server_name": server_name or "cict-server",
+        "data_root": "/data/app",
+        "backend_jar": jar_path,
+        "frontend_path": frontend_path,
+        "db_password": secret_values["DB_PASSWORD"],
+        "rabbit_password": secret_values["RABBIT_PASSWORD"],
+        "rabbit_admin_password": secret_values["RABBIT_ADMIN_PASSWORD"],
+        "rustfs_access_key": secret_values["RUSTFS_ACCESS_KEY"],
+        "rustfs_secret": secret_values["RUSTFS_SECRET"],
+    }
+    deploy_app = bool(jar_path and frontend_path)
+    try:
+        config, secret_map = installer_engine.validate_payload(payload, execute=deploy_app)
+    except installer_engine.InstallError as exc:
+        append(str(exc))
+        return 1
+    if not deploy_app:
+        config = {
+            "server_name": installer_engine.clean_label(server_name or "cict-server"),
+            "data_root": "/data/app",
+            "backend_jar": "",
+            "frontend_path": "",
+        }
+        secret_map = {
+            "db_password": secret_values["DB_PASSWORD"],
+            "rabbit_password": secret_values["RABBIT_PASSWORD"],
+            "rabbit_admin_password": secret_values["RABBIT_ADMIN_PASSWORD"],
+            "rustfs_access_key": secret_values["RUSTFS_ACCESS_KEY"],
+            "rustfs_secret": secret_values["RUSTFS_SECRET"],
+        }
+        append("未提供 JAR 和前端，只装直装运行环境，不部署应用。")
+
+    def log_callback(task_id, message, level="info"):
+        append(f"[{task_id}] {message}")
+
+    def progress_callback(task_id, value, message):
+        append(f"[{task_id}] {value}% {message}")
+
+    context = installer_engine.InstallContext(config, secret_map, log_callback, progress_callback)
+    tasks = [name for name in ONLINE_DIRECT_TASKS if deploy_app or name not in ("backend", "acceptance")]
+    for task_id in tasks:
+        append(f"开始 {task_id}")
+        try:
+            installer_engine.run_task(task_id, context)
+        except installer_engine.InstallError as exc:
+            append(str(exc))
+            return 1
+    append("Ubuntu 直装（在线）完成。")
+    return 0
+
+
+def start_direct(payload):
+    if os.geteuid() != 0:
+        return {"ok": False, "error": "直装需要用 sudo/root 运行运维页"}
+    if DATA_LOCK.locked():
+        return {"ok": False, "error": "数据导出或导入正在进行，请等它结束"}
+    if JOB.running:
+        return {"ok": False, "error": "已有任务在运行"}
+    mode = (payload.get("direct_mode") or "").strip()
+    jar_path = (payload.get("app_jar") or "").strip()
+    frontend_path = (payload.get("frontend") or "").strip()
+    if jar_path and not Path(jar_path).is_file():
+        return {"ok": False, "error": f"JAR 不存在: {jar_path}"}
+    if frontend_path and not Path(frontend_path).exists():
+        return {"ok": False, "error": f"前端路径不存在: {frontend_path}"}
+    root = installer_root()
+    if mode == "online":
+        if bool(jar_path) != bool(frontend_path):
+            return {"ok": False, "error": "在线直装要同时填写 JAR 和前端路径，或两者都留空（只装环境）"}
+        started = JOB.start_fn(
+            "direct-online",
+            lambda append: _run_online_direct(append, payload.get("server_name") or "", jar_path, frontend_path),
+        )
+        return {"ok": started, "note": "在线直装已开始，输出在底部抽屉"}
+    if mode == "offline":
+        package_dir = Path((payload.get("package_dir") or "").strip()).expanduser()
+        script = package_dir / "install-offline.sh"
+        if not script.is_file():
+            bundled = (root / "offline" / "install-offline.sh") if root else None
+            return {"ok": False, "error": f"离线包目录里没有 install-offline.sh: {package_dir}"
+                    + (f"。仓库里的脚本在 {bundled}" if bundled else "")}
+        cmd = [str(script)]
+        if jar_path:
+            cmd += ["--app-jar", jar_path]
+        if frontend_path:
+            cmd += ["--frontend", frontend_path]
+        started = JOB.start(cmd, cwd=package_dir, label="direct-offline")
+        return {"ok": started, "cmd": " ".join(cmd)}
+    if mode == "offline-build":
+        script = (root / "offline" / "build-offline.sh") if root else None
+        if script is None or not script.is_file():
+            return {"ok": False, "error": "找不到 installer/offline/build-offline.sh。制包需要在仓库的联网 Ubuntu 24.04 上做。"}
+        tag = (payload.get("tag") or "").strip()
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", tag or ""):
+            return {"ok": False, "error": "离线制包需要版本号，例如 2.1.2"}
+        cmd = [str(script), "--tag", tag]
+        if jar_path:
+            cmd += ["--app-jar", jar_path]
+        if frontend_path:
+            cmd += ["--frontend", frontend_path]
+        started = JOB.start(cmd, cwd=script.parent, label="direct-offline-build")
+        return {"ok": started, "cmd": " ".join(cmd)}
+    return {"ok": False, "error": "请选择在线直装、离线安装或离线制包"}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2418,6 +2831,8 @@ class Handler(BaseHTTPRequestHandler):
                                       payload.get("service", ""), payload.get("action", "")))
         elif path == "/api/install":
             self._json(self.start_install(self.read_json_body()))
+        elif path == "/api/direct":
+            self._json(start_direct(self.read_json_body()))
         elif path == "/api/upgrade/backend":
             tag = (query.get("tag") or [""])[0]
             target = current_target((query.get("target_dir") or [None])[0])
@@ -2495,6 +2910,7 @@ class Handler(BaseHTTPRequestHandler):
             "tag": "",
             "has_app": "app" in profiles,
             "service_enabled": {svc: service_enabled(profiles, svc) for svc, _, _ in SERVICES},
+            "direct": direct_sources(),
         }
 
     def save_config(self, payload):
