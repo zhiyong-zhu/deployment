@@ -10,17 +10,20 @@ Windows 宿主机（Hyper-V / VMware 虚拟机，见部署文档第 2 章）或�
 
 ## 一键安装（Docker 主路线）
 
-在线部署（目标机直接联网，一条命令完成 Docker 安装到验收）：
+在线部署（目标机直接联网）。可先只装环境，再补应用包：
 
 ```bash
 cd deploy
+sudo ./bundle/install.sh --online
+# 或一次装完：
 sudo ./bundle/install.sh --online --app-jar <jar> --frontend <zip或目录> --tag <唯一版本号>
 ```
 
-Windows 本机开发（已安装 Docker Desktop，不是生产路径）：双击 `deploy/bundle/install.cmd`，或把后端 JAR 和前端 zip 拖到 `install.cmd` 上。命令行等价于：
+Windows 本机开发（已安装 Docker Desktop，不是生产路径）：双击 `deploy/bundle/install.cmd` 可只装依赖环境；带上 JAR/zip 则一次装完：
 
 ```bat
 cd deploy\bundle
+install.cmd
 install.cmd -AppJar D:\pkg\cict.jar -Frontend D:\pkg\dist.zip -Tag 2.1.2
 ```
 
