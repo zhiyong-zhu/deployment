@@ -73,6 +73,8 @@ sudo ./install-offline.sh
 
 脚本不启用 UFW，避免锁死非标准 SSH 端口。确认 SSH 端口后，按网络策略手工放行 `80/tcp`。MariaDB、Redis、RabbitMQ、RustFS 和后端默认只听 `127.0.0.1`。
 
+已经解压、里面仍是旧 `install-offline.sh` 的包，不必重打 551MB 的 tar。把本目录更新后的 `install-offline.sh` 和 `packages.sh` 拷进解压目录再执行即可。脚本会从 `Packages.gz` 写出权限 644 的 `Packages`，把 `Filename` 改成绝对路径，并用 `Acquire::Languages=none` 与 `APT::Sandbox::User=root` 调用 apt，因此包放在 `/root`（mode 700）下也能读，且不改 `/root` 的权限。
+
 ## 没有 JAR / 前端
 
 缺 JAR、缺前端，或两者都缺，安装都会成功：先把运行环境装完。包内如果有 `app/app.jar` 或 `app/frontend/index.html`，不带参数就会用它们。

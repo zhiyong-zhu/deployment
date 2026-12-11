@@ -252,23 +252,34 @@ load_secrets() {
   [[ "$RABBITMQ_APP_PASSWORD" != "$RABBITMQ_ADMIN_PASSWORD" ]] || die "RabbitMQ 应用账号与管理账号不能使用相同密码"
 }
 
-install_debs() {
-  local empty list
-  empty="$(mktemp -d "$WORK/apt-parts.XXXXXX")"
-  list="$(mktemp "$WORK/sources.XXXXXX")"
-  printf 'deb [trusted=yes] file:%s ./\n' "$SCRIPT_DIR/deb-repo" > "$list"
-  local -a opts=(
+offline_apt_opts() {
+  local list="$1" empty="$2"
+  # 只使用包内 file: 源。Acquire::Languages=none 不再请求 Translation-en。
+  # APT::Sandbox::User=root：包若解压在 /root（mode 700）下，_apt 无法进入；
+  # 不修改 /root 本身的权限。
+  OFFLINE_APT_OPTS=(
     -o "Dir::Etc::sourcelist=${list}"
     -o "Dir::Etc::sourceparts=${empty}"
     -o "APT::Get::List-Cleanup=0"
     -o "APT::Install-Recommends=false"
     -o "Acquire::AllowInsecureRepositories=true"
+    -o "Acquire::Languages=none"
+    -o "APT::Sandbox::User=root"
     -o "Dpkg::Options::=--force-confdef"
     -o "Dpkg::Options::=--force-confold"
   )
+}
+
+install_debs() {
+  local empty list
+  prepare_offline_deb_repo "$SCRIPT_DIR/deb-repo" 1
+  empty="$(mktemp -d "$WORK/apt-parts.XXXXXX")"
+  list="$(mktemp "$WORK/sources.XXXXXX")"
+  printf 'deb [trusted=yes] file:%s ./\n' "$SCRIPT_DIR/deb-repo" > "$list"
+  offline_apt_opts "$list" "$empty"
   log "从离线仓库安装 deb（不访问网络源）..."
-  apt-get "${opts[@]}" update
-  apt-get "${opts[@]}" install -y --no-download "${ALL_PACKAGES[@]}"
+  apt-get "${OFFLINE_APT_OPTS[@]}" update
+  apt-get "${OFFLINE_APT_OPTS[@]}" install -y --no-download "${ALL_PACKAGES[@]}"
   hash -r || true
 }
 
@@ -1061,6 +1072,29 @@ PY
   unzip -q "$tmp/good.zip" -d "$unpacked"
   [[ "$(frontend_root "$unpacked")" == "$unpacked/dist" ]] || die "前端目录识别失败"
   rm -rf "$tmp" "$unpacked"
+
+  # shellcheck disable=SC1091
+  source "$SCRIPT_DIR/packages.sh"
+  local repo mode joined
+  repo="$(mktemp -d)"
+  printf 'Package: dummy\nVersion: 1\nFilename: ./dummy.deb\nSize: 0\n' | gzip -c > "$repo/Packages.gz"
+  prepare_offline_deb_repo "$repo" 1
+  [[ -f "$repo/Packages" ]] || die "只有 Packages.gz 时未生成 Packages"
+  mode="$(stat -c '%a' "$repo/Packages")"
+  [[ "$mode" == "644" ]] || die "Packages 权限是 ${mode}，应为 644"
+  grep -qx "Filename: ${repo}/dummy.deb" "$repo/Packages" || die "Filename 未改成绝对路径: $(cat "$repo/Packages")"
+  printf 'Package: dummy2\nFilename: other.deb\n' | gzip -c > "$repo/Packages.gz"
+  prepare_offline_deb_repo "$repo" 1
+  grep -qx "Filename: ${repo}/other.deb" "$repo/Packages" || die "未改写不带 ./ 的 Filename"
+  printf 'Package: dummy3\nFilename: /already/abs.deb\n' | gzip -c > "$repo/Packages.gz"
+  prepare_offline_deb_repo "$repo" 1
+  grep -qx "Filename: /already/abs.deb" "$repo/Packages" || die "已是绝对路径的 Filename 被改坏"
+  offline_apt_opts /tmp/cict-sources.list /tmp/cict-empty
+  joined=" ${OFFLINE_APT_OPTS[*]} "
+  [[ "$joined" == *"Acquire::Languages=none"* ]] || die "未关闭 apt 翻译索引"
+  [[ "$joined" == *"APT::Sandbox::User=root"* ]] || die "未把 apt 沙箱用户设为 root"
+  [[ "$joined" == *"Dir::Etc::sourcelist=/tmp/cict-sources.list"* ]] || die "apt 源未限制在本地清单"
+  rm -rf "$repo"
   log "自测通过"
 }
 
