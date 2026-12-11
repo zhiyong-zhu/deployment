@@ -4,6 +4,7 @@
 单文件、仅依赖 Python 3 标准库（Ubuntu 24.04 自带 python3，离线可用）。
 - 部署：浏览器中编辑配置/密码 → 调用 install.sh 完成安装/升级（引擎逻辑不复制）
 - 运维：概览/改配置一键应用（docker compose up -d）/服务独立启停重启/前后端独立升级/看日志
+- 数据：分别导出/导入 MariaDB、Redis 持久化、RabbitMQ 持久化、RustFS 桶 pike
 - 自身：由 install.sh 安装为 systemd 服务 cict-ops 常驻；支持上传新版 .run 在线自更新
 - 安全：只绑定 127.0.0.1:8788（远程走 SSH 隧道）；GUI/console.env 中的 SERVER_TOKEN
   作为访问令牌（X-Token 头或 ?token=），未配置时退化为无鉴权并打警告（仅限一次性向导场景）
@@ -14,6 +15,9 @@
   手动离线模式（bundle 解压目录内）: sudo python3 deploy-gui.py
   然后浏览器访问 http://127.0.0.1:8788
 """
+import hashlib
+import hmac
+import http.client
 import io
 import json
 import os
@@ -27,18 +31,19 @@ import tempfile
 import threading
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
 import zipfile
 from collections import deque
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 PORT = 8788
 SCRIPT_DIR = Path(__file__).resolve().parent
 GITHUB_REPO = "zhiyong-zhu/deployment"
-# 上传体大小上限（字节）：后端 JAR 2GB / 前端 zip 1GB / 控制台更新包 200MB
-MAX_UPLOAD = {"backend": 2 << 30, "frontend": 1 << 30, "update": 200 << 20}
+# 上传体大小上限（字节）：后端 JAR 2GB / 前端 zip 1GB / 控制台更新包 200MB / 数据导入 32GB
+MAX_UPLOAD = {"backend": 2 << 30, "frontend": 1 << 30, "update": 200 << 20, "data": 32 << 30}
 
 # ===== 模式与路径定位 =====
 if (SCRIPT_DIR / "manifest.sha256").is_file():
@@ -242,6 +247,8 @@ class Job:
 
 
 JOB = Job()
+# 数据导出/导入会停库或整目录替换，与 compose 变更互斥
+DATA_LOCK = threading.Lock()
 # 跨请求的界面回显状态（Handler 实例每连接新建，不能放 self）
 UI_STATE = {"app_jar": "", "frontend": ""}
 
@@ -522,6 +529,8 @@ def target_files_save(target_dir, files):
 
 def apply_changes(target_dir):
     """应用配置变更：docker compose up -d（只重建配置有变化的容器）。"""
+    if DATA_LOCK.locked():
+        return {"ok": False, "error": "数据导出或导入正在进行，请等它结束"}
     if JOB.running:
         return {"ok": False, "error": "已有任务在运行，请等它结束"}
     ok, err = compose_validate(target_dir)
@@ -557,6 +566,8 @@ def service_action(target_dir, service, action):
         return {"ok": False, "error": f"未知服务: {service}"}
     if action not in ("start", "stop", "restart"):
         return {"ok": False, "error": f"不支持的操作: {action}"}
+    if DATA_LOCK.locked():
+        return {"ok": False, "error": "数据导出或导入正在进行，请等它结束"}
     if JOB.running:
         return {"ok": False, "error": "已有任务在运行，请等它结束"}
     started = JOB.start(["docker", "compose", action, service], cwd=target_dir,
@@ -598,6 +609,8 @@ def upgrade_backend(target_dir, temp_path, new_tag=""):
             new = re.sub(r"^CICT_IMAGE_TAG=.*$", f"CICT_IMAGE_TAG={new_tag}", text, flags=re.M)
             if new != text:
                 env_path.write_text(new, encoding="utf-8")
+    if DATA_LOCK.locked():
+        return {"ok": False, "error": "JAR 已替换，但数据导出或导入正在进行，未启动构建；请稍后手动执行「应用变更」"}
     if JOB.running:
         return {"ok": False, "error": "JAR 已替换，但有任务在运行，未启动构建；请稍后手动执行「应用变更」"}
     started = JOB.start(
@@ -753,6 +766,880 @@ def update_apply_file(run_path):
         shutil.rmtree(dest, ignore_errors=True)
 
 
+# ===== 数据导出 / 导入 =====
+# MariaDB 走逻辑备份（与部署文档 A.7 相同的 mariadb-dump，并加上 DROP DATABASE，导入才能覆盖同名库）。
+# Redis / RabbitMQ 的持久化就是数据卷里的文件：停服务后打包，导入时整目录替换。
+# Redis 编排打开了 appendonly，重启只认 AOF，所以不能只换 dump.rdb。
+# RustFS 按现有用法只动存储桶 pike（path-style S3 + SigV4，区域 us-east-1，与 install.sh 创建桶一致），
+# 不直接拷贝 data/rustfs 磁盘文件。
+
+class DataError(Exception):
+    pass
+
+
+PIKE_BUCKET = "pike"
+DATA_KIND_ORDER = ("mariadb", "redis", "rabbitmq", "rustfs")
+VOLUME_KINDS = {
+    "redis": {"service": "redis", "container": "cict-redis", "rel": "data/redis"},
+    "rabbitmq": {"service": "rabbitmq", "container": "cict-rabbitmq", "rel": "data/rabbitmq"},
+}
+DATA_KINDS = {
+    "mariadb": {
+        "id": "mariadb",
+        "label": "MariaDB 数据",
+        "summary": (
+            "从运行中的 MariaDB 做逻辑备份（mariadb-dump 全库，含例程、事件、触发器），"
+            "对应数据卷 data/mariadb。导出不停止数据库。"
+        ),
+        "overwrite": (
+            "导入会执行备份里的 DROP DATABASE 再重建，覆盖同名库的表、视图、例程、事件和触发器"
+            "（包含 mysql 系统库里的账号与权限）。备份中没有的库不会删除。"
+            "导入期间若 cict 后端在运行，会先停止，完成后重新启动。"
+        ),
+    },
+    "redis": {
+        "id": "redis",
+        "label": "Redis 持久化",
+        "summary": (
+            "打包数据卷 data/redis 里的持久化文件。当前编排开启了 appendonly，Redis 重启时以 AOF 为准。"
+            "导出前会停止 Redis，让持久化落盘后再打包，然后重新启动。"
+        ),
+        "overwrite": (
+            "导入会停止 Redis，用备份完整替换数据目录 data/redis"
+            "（目录里原有的 AOF/RDB 全部清掉，所有键变为备份中的内容），然后重新启动。"
+            "依赖 Redis 的 cict 在此期间会报错。"
+        ),
+    },
+    "rabbitmq": {
+        "id": "rabbitmq",
+        "label": "RabbitMQ 持久化",
+        "summary": (
+            "打包数据卷 data/rabbitmq（RabbitMQ 的 Mnesia 持久化，含持久化队列里的消息）。"
+            "导出前会停止 RabbitMQ，打包完成后再启动。"
+        ),
+        "overwrite": (
+            "导入会停止 RabbitMQ，用备份完整替换数据目录 data/rabbitmq，"
+            "覆盖持久化消息、队列、交换机、绑定和用户数据，然后重新启动。"
+            "请在当前这个容器上恢复；容器若被重建，节点名变化后这份持久化可能无法加载。"
+        ),
+    },
+    "rustfs": {
+        "id": "rustfs",
+        "label": "RustFS 文件数据（桶 pike）",
+        "summary": (
+            "通过 S3 API（path-style，密钥用部署目录 .env 的 RUSTFS_ACCESS_KEY / RUSTFS_SECRET_KEY）"
+            "导出存储桶 pike 里的全部对象。与安装器和后端配置一样只使用 pike 桶，不直接拷贝 data/rustfs 磁盘文件。"
+        ),
+        "overwrite": (
+            "导入会把备份中的对象写回存储桶 pike（同名 key 被覆盖），并删除当前桶里有、备份里没有的对象。"
+            "备份若是空桶，导入会清空 pike。其他桶、访问密钥，以及 pike 以外的数据不动。"
+        ),
+    },
+}
+_LAYOUT = {"mariadb": "sql", "redis": "volume", "rabbitmq": "volume", "rustfs": "s3"}
+_MARIADB_DUMP_CMD = (
+    'mariadb-dump -uroot -p"$MARIADB_ROOT_PASSWORD" '
+    "--all-databases --single-transaction --routines --events --triggers "
+    "--add-drop-database --default-character-set=utf8mb4"
+)
+_MARIADB_RESTORE_CMD = (
+    'mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" --binary-mode --default-character-set=utf8mb4'
+)
+_ARCHIVE_FILES = {"manifest.json", "dump.sql", "objects.json"}
+
+
+def data_catalog():
+    return {"ok": True, "kinds": [DATA_KINDS[kind] for kind in DATA_KIND_ORDER]}
+
+
+def _tail(blob, limit=400):
+    if not blob:
+        return ""
+    if isinstance(blob, bytes):
+        blob = blob.decode("utf-8", "replace")
+    lines = blob.strip().splitlines()
+    return (lines[-1] if lines else "")[:limit]
+
+
+def _run(cmd, cwd=None, timeout=120, stdin=None, stdout=None):
+    try:
+        return subprocess.run(
+            list(cmd),
+            cwd=str(cwd) if cwd else None,
+            timeout=timeout,
+            stdin=stdin,
+            stdout=subprocess.PIPE if stdout is None else stdout,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise DataError("未找到 docker 命令") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise DataError("命令执行超时") from exc
+
+
+def _sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _now_iso():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _base_manifest(kind, layout):
+    return {
+        "product": "cict-ops",
+        "version": 1,
+        "kind": kind,
+        "layout": layout,
+        "created_at": _now_iso(),
+    }
+
+
+def _require_target(target):
+    target = str(target or "")
+    base = Path(target)
+    if not target.startswith("/"):
+        raise DataError("部署目录必须是绝对路径")
+    if not (base / "docker-compose.yml").is_file():
+        raise DataError(f"{target} 不是有效的部署目录（缺少 docker-compose.yml）")
+    return base
+
+
+def _aws_encode(value):
+    return quote(str(value), safe="-_.~")
+
+
+def _canonical_query(query):
+    if not query:
+        return ""
+    pairs = [(_aws_encode(key), _aws_encode(value)) for key, value in query.items()]
+    pairs.sort()
+    return "&".join(f"{key}={value}" for key, value in pairs)
+
+
+def _canonical_header_block(headers):
+    items = []
+    for key, value in headers.items():
+        name = key.lower().strip()
+        cleaned = " ".join(str(value).strip().split())
+        items.append((name, cleaned))
+    items.sort()
+    signed = ";".join(name for name, _ in items)
+    block = "".join(f"{name}:{value}\n" for name, value in items)
+    return block, signed
+
+
+def sign_aws4(*, method, uri, query, headers, payload_hash, access_key, secret_key,
+              amz_date, region="us-east-1", service="s3"):
+    """返回 Authorization 头。headers 为参与签名的头（小写名），须含 x-amz-date。"""
+    canonical_headers, signed = _canonical_header_block(headers)
+    canonical_request = (
+        f"{method}\n{uri}\n{_canonical_query(query)}\n"
+        f"{canonical_headers}\n{signed}\n{payload_hash}"
+    )
+    date_stamp = amz_date[:8]
+    scope = f"{date_stamp}/{region}/{service}/aws4_request"
+    string_to_sign = (
+        "AWS4-HMAC-SHA256\n"
+        f"{amz_date}\n{scope}\n{hashlib.sha256(canonical_request.encode()).hexdigest()}"
+    )
+    key = hmac.new(("AWS4" + secret_key).encode(), date_stamp.encode(), hashlib.sha256).digest()
+    key = hmac.new(key, region.encode(), hashlib.sha256).digest()
+    key = hmac.new(key, service.encode(), hashlib.sha256).digest()
+    key = hmac.new(key, b"aws4_request", hashlib.sha256).digest()
+    signature = hmac.new(key, string_to_sign.encode(), hashlib.sha256).hexdigest()
+    return (
+        f"AWS4-HMAC-SHA256 Credential={access_key}/{scope}, "
+        f"SignedHeaders={signed}, Signature={signature}"
+    )
+
+
+def _object_uri(key):
+    if not isinstance(key, str) or key == "" or any(ch in key for ch in "\r\n\x00"):
+        raise DataError("对象 key 非法")
+    return f"/{PIKE_BUCKET}/" + "/".join(_aws_encode(part) for part in key.split("/"))
+
+
+def _s3_error(status, payload):
+    code = message = ""
+    try:
+        root = ET.fromstring(payload or b"")
+    except ET.ParseError:
+        root = None
+    if root is not None:
+        for el in root.iter():
+            name = el.tag.split("}")[-1]
+            if name == "Code" and el.text and not code:
+                code = el.text.strip()
+            elif name == "Message" and el.text and not message:
+                message = el.text.strip()
+    detail = ": ".join(part for part in (code, message) if part)
+    return f"HTTP {status}" + (f"（{detail}）" if detail else "")
+
+
+class S3Client:
+    """访问本机 RustFS 的 path-style S3。签名与 install.sh 创建 pike 桶一致。"""
+
+    def __init__(self, host, port, access_key, secret_key):
+        self.host = host
+        self.port = int(port)
+        self.access_key = access_key
+        self.secret_key = secret_key
+
+    def host_header(self):
+        if self.port == 80:
+            return self.host
+        return f"{self.host}:{self.port}"
+
+    def request(self, method, uri, query=None, body=b"", content_type=None,
+                body_path=None, payload_hash=None, dest_path=None, timeout=120):
+        query = query or {}
+        if body_path is not None:
+            payload_hash = payload_hash or _sha256_file(body_path)
+            length = Path(body_path).stat().st_size
+            payload = None
+        else:
+            if isinstance(body, str):
+                body = body.encode()
+            payload = body
+            payload_hash = hashlib.sha256(payload).hexdigest()
+            length = len(payload)
+        amz_date = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        signed_map = {
+            "host": self.host_header(),
+            "x-amz-content-sha256": payload_hash,
+            "x-amz-date": amz_date,
+        }
+        if content_type:
+            signed_map["content-type"] = content_type
+        authorization = sign_aws4(
+            method=method, uri=uri, query=query, headers=signed_map,
+            payload_hash=payload_hash, access_key=self.access_key,
+            secret_key=self.secret_key, amz_date=amz_date,
+        )
+        send = {
+            "Host": signed_map["host"],
+            "x-amz-date": amz_date,
+            "x-amz-content-sha256": payload_hash,
+            "Authorization": authorization,
+        }
+        if content_type:
+            send["Content-Type"] = content_type
+        target = uri + (("?" + _canonical_query(query)) if query else "")
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+        try:
+            conn.putrequest(method, target, skip_host=True, skip_accept_encoding=True)
+            if method in ("PUT", "POST"):
+                send["Content-Length"] = str(length)
+            for key, value in send.items():
+                conn.putheader(key, value)
+            conn.endheaders()
+            if body_path is not None:
+                with open(body_path, "rb") as handle:
+                    while True:
+                        chunk = handle.read(1 << 20)
+                        if not chunk:
+                            break
+                        conn.send(chunk)
+            elif payload and method in ("PUT", "POST"):
+                conn.send(payload)
+            response = conn.getresponse()
+            status = response.status
+            headers = response.headers
+            if dest_path is not None and status == 200:
+                with open(dest_path, "wb") as out:
+                    while True:
+                        chunk = response.read(1 << 20)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                return status, b"", headers
+            return status, response.read(1 << 20), headers
+        except DataError:
+            raise
+        except OSError as exc:
+            raise DataError(f"连接 RustFS 失败（{self.host}:{self.port}）: {exc}") from exc
+        finally:
+            conn.close()
+
+
+def _rustfs_endpoint(env):
+    port_text = env.get("RUSTFS_PORT") or "9000"
+    if not port_text.isdigit() or not 1 <= int(port_text) <= 65535:
+        raise DataError(f"RUSTFS_PORT 非法: {port_text}")
+    bind = env.get("RUSTFS_BIND_ADDRESS") or "0.0.0.0"
+    host = "127.0.0.1" if bind in ("0.0.0.0", "::", "") else bind
+    return host, int(port_text)
+
+
+def _pike_client(target):
+    env = target_env(target)
+    access_key = env.get("RUSTFS_ACCESS_KEY", "")
+    secret_key = env.get("RUSTFS_SECRET_KEY", "")
+    if not access_key or not secret_key:
+        raise DataError("部署目录 .env 缺少 RUSTFS_ACCESS_KEY 或 RUSTFS_SECRET_KEY")
+    host, port = _rustfs_endpoint(env)
+    return S3Client(host, port, access_key, secret_key)
+
+
+def _local_name(tag):
+    return tag.split("}")[-1]
+
+
+def _parse_list(payload):
+    try:
+        root = ET.fromstring(payload)
+    except ET.ParseError as exc:
+        raise DataError("RustFS 返回的对象列表无法解析") from exc
+    keys = []
+    truncated = False
+    token = ""
+    for el in list(root):
+        name = _local_name(el.tag)
+        if name == "Contents":
+            key = ""
+            for child in list(el):
+                if _local_name(child.tag) == "Key":
+                    key = child.text or ""
+            if key:
+                keys.append(key)
+        elif name == "IsTruncated":
+            truncated = (el.text or "").strip().lower() == "true"
+        elif name == "NextContinuationToken" and el.text:
+            token = el.text
+    return keys, truncated, token
+
+
+def _list_pike(client):
+    keys = []
+    token = ""
+    seen = set()
+    while True:
+        query = {"list-type": "2", "max-keys": "1000"}
+        if token:
+            if token in seen:
+                raise DataError("列举 pike 对象时分页没有前进")
+            seen.add(token)
+            query["continuation-token"] = token
+        status, body, _headers = client.request("GET", f"/{PIKE_BUCKET}", query=query, timeout=120)
+        if status != 200:
+            raise DataError(f"列举存储桶 pike 失败: {_s3_error(status, body)}")
+        page, truncated, token = _parse_list(body)
+        keys.extend(page)
+        if len(keys) > 1_000_000:
+            raise DataError("pike 对象超过 100 万，已中止")
+        if not truncated:
+            return keys
+        if not token:
+            raise DataError("列举 pike 对象时缺少 continuation-token")
+
+
+def _bucket_exists(client):
+    status, body, _headers = client.request(
+        "GET", f"/{PIKE_BUCKET}", query={"list-type": "2", "max-keys": "1"}, timeout=60)
+    if status == 200:
+        return True
+    if status == 404:
+        return False
+    raise DataError(f"访问存储桶 pike 失败: {_s3_error(status, body)}")
+
+
+def _ensure_bucket(client):
+    if _bucket_exists(client):
+        return
+    status, body, _headers = client.request("PUT", f"/{PIKE_BUCKET}", body=b"", timeout=60)
+    if status not in (200, 409):
+        raise DataError(f"创建存储桶 pike 失败: {_s3_error(status, body)}")
+
+
+def _safe_content_type(value):
+    value = (value or "application/octet-stream").split(";")[0].strip().lower()
+    if not re.fullmatch(r"[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+", value):
+        return "application/octet-stream"
+    return value
+
+
+def _service_was_running(container):
+    proc = _run(["docker", "inspect", "-f", "{{.State.Running}}", container], timeout=20)
+    if proc.returncode == 0:
+        return (proc.stdout or b"").strip() == b"true"
+    err = (proc.stderr or b"").decode("utf-8", "replace").lower()
+    if "no such object" in err or "no such container" in err:
+        return False
+    raise DataError(f"无法查询容器 {container}: {_tail(proc.stderr or proc.stdout)}")
+
+
+def _with_service_stopped(target, service, container, work):
+    """服务在跑就先停，work 结束后再拉起。没在跑则只执行 work。"""
+    running = _service_was_running(container)
+    if running:
+        proc = _run(["docker", "compose", "stop", service], cwd=target, timeout=180)
+        if proc.returncode != 0:
+            raise DataError(f"停止 {service} 失败: {_tail(proc.stderr or proc.stdout)}")
+    try:
+        result = work()
+    except Exception as exc:
+        if running:
+            proc = _run(["docker", "compose", "start", service], cwd=target, timeout=180)
+            if proc.returncode != 0:
+                raise DataError(
+                    f"{exc}；且重新启动 {service} 失败: {_tail(proc.stderr or proc.stdout)}"
+                ) from exc
+        raise
+    if running:
+        proc = _run(["docker", "compose", "start", service], cwd=target, timeout=180)
+        if proc.returncode != 0:
+            raise DataError(
+                f"数据已处理，但重新启动 {service} 失败: {_tail(proc.stderr or proc.stdout)}。请到服务页手动启动"
+            )
+    return result
+
+
+def _chown_tree(path, uid, gid):
+    try:
+        os.chown(path, uid, gid)
+        for root, dirs, files in os.walk(path):
+            for name in list(dirs) + list(files):
+                os.chown(os.path.join(root, name), uid, gid)
+    except OSError as exc:
+        raise DataError(f"无法设置数据目录属主（控制台需要 root 运行）: {exc}") from exc
+
+
+def replace_volume(dest: Path, src: Path):
+    """用 src 的内容替换 dest，并保留 dest 原有的属主。"""
+    if not src.is_dir():
+        raise DataError("备份里没有数据目录")
+    if not dest.parent.is_dir():
+        raise DataError(f"找不到上级目录 {dest.parent}")
+    if dest.exists() and not dest.is_dir():
+        raise DataError(f"{dest} 不是目录")
+    if dest.exists():
+        uid, gid = dest.stat().st_uid, dest.stat().st_gid
+    else:
+        uid, gid = dest.parent.stat().st_uid, dest.parent.stat().st_gid
+    staging = dest.parent / f".{dest.name}.staging-import"
+    backup = dest.parent / f".{dest.name}.bak-import"
+    if staging.exists():
+        shutil.rmtree(staging)
+    if backup.exists():
+        shutil.rmtree(backup)
+    shutil.copytree(src, staging, symlinks=False)
+    try:
+        _chown_tree(staging, uid, gid)
+        if dest.exists():
+            dest.rename(backup)
+        staging.rename(dest)
+    except Exception:
+        if not dest.exists() and backup.exists():
+            backup.rename(dest)
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        raise
+    if backup.exists():
+        shutil.rmtree(backup, ignore_errors=True)
+
+
+def _tree_fingerprint(root: Path):
+    files = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        current = Path(dirpath)
+        for name in dirnames:
+            path = current / name
+            if path.is_symlink():
+                raise DataError(f"数据目录含符号链接，已中止: {path.name}")
+        for name in filenames:
+            path = current / name
+            if path.is_symlink():
+                raise DataError(f"数据目录含符号链接，已中止: {path.name}")
+            files.append((path.relative_to(root).as_posix(), _sha256_file(path)))
+    files.sort()
+    digest = hashlib.sha256()
+    for rel, file_hash in files:
+        digest.update(rel.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(file_hash.encode("ascii"))
+        digest.update(b"\n")
+    return digest.hexdigest(), len(files)
+
+
+def _add_bytes(tar, arcname, data):
+    info = tarfile.TarInfo(arcname)
+    info.size = len(data)
+    info.mtime = int(datetime.now(timezone.utc).timestamp())
+    info.mode = 0o644
+    tar.addfile(info, io.BytesIO(data))
+
+
+def _add_dir(tar, arcname):
+    info = tarfile.TarInfo(arcname.rstrip("/") + "/")
+    info.type = tarfile.DIRTYPE
+    info.mode = 0o755
+    info.mtime = int(datetime.now(timezone.utc).timestamp())
+    tar.addfile(info)
+
+
+def _add_manifest(tar, manifest):
+    raw = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode()
+    _add_bytes(tar, "manifest.json", raw)
+
+
+def _add_tree(tar, src: Path, prefix: str):
+    for dirpath, dirnames, filenames in os.walk(src):
+        dirnames.sort()
+        filenames.sort()
+        current = Path(dirpath)
+        kept = []
+        for name in dirnames:
+            path = current / name
+            if path.is_symlink():
+                raise DataError(f"数据目录含符号链接，已中止: {path.name}")
+            kept.append(name)
+        dirnames[:] = kept
+        rel = current.relative_to(src).as_posix()
+        if rel != ".":
+            _add_dir(tar, f"{prefix}/{rel}")
+        for name in filenames:
+            path = current / name
+            if path.is_symlink():
+                raise DataError(f"数据目录含符号链接，已中止: {path.name}")
+            tar.add(path, arcname=f"{prefix}/{path.relative_to(src).as_posix()}", recursive=False)
+
+
+def _dump_looks_valid(path: Path):
+    size = path.stat().st_size
+    if size < 32:
+        return False
+    with path.open("rb") as handle:
+        head = handle.read(8192)
+        handle.seek(max(0, size - 4096))
+        tail = handle.read()
+    if b"Dump completed" in tail:
+        return True
+    return b"CREATE DATABASE" in head or b"MariaDB dump" in head or b"MySQL dump" in head
+
+
+def _check_member(member):
+    name = member.name.replace("\\", "/")
+    if name.startswith("/") or name.startswith("../"):
+        raise DataError("压缩包路径非法")
+    stripped = name[2:] if name.startswith("./") else name
+    parts = [part for part in stripped.split("/") if part]
+    if not parts or any(part == ".." for part in parts):
+        raise DataError("压缩包路径非法")
+    if member.issym() or member.islnk() or member.isdev() or member.isfifo():
+        raise DataError("压缩包含链接或特殊文件，已拒绝")
+    rel = "/".join(parts)
+    if rel in _ARCHIVE_FILES:
+        if not member.isfile():
+            raise DataError("压缩包结构非法")
+        return
+    if rel in ("volume", "objects"):
+        if not member.isdir():
+            raise DataError("压缩包结构非法")
+        return
+    if rel.startswith("volume/") or rel.startswith("objects/"):
+        if member.isdir() or member.isfile():
+            return
+        raise DataError("压缩包结构非法")
+    raise DataError(f"压缩包含未预期的内容: {rel}")
+
+
+def _extract_archive(archive_path, dest: Path):
+    try:
+        tar = tarfile.open(archive_path, "r:gz")
+    except tarfile.TarError as exc:
+        raise DataError("不是有效的备份压缩包") from exc
+    with tar:
+        members = tar.getmembers()
+        total = 0
+        for member in members:
+            _check_member(member)
+            if member.isfile():
+                total += member.size
+                if total > MAX_UPLOAD["data"]:
+                    raise DataError("备份解压后超过大小上限")
+        try:
+            tar.extractall(dest, members=members, filter="data")
+        except TypeError:
+            tar.extractall(dest, members=members)
+    manifest_path = dest / "manifest.json"
+    if not manifest_path.is_file():
+        raise DataError("压缩包缺少 manifest.json")
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise DataError("manifest.json 无法解析") from exc
+    if manifest.get("product") != "cict-ops" or manifest.get("version") != 1:
+        raise DataError("不是本控制台支持的备份文件")
+    if manifest.get("kind") not in DATA_KINDS or manifest.get("layout") != _LAYOUT.get(manifest.get("kind")):
+        raise DataError("备份类型无法识别")
+    return manifest
+
+
+def _export_filename(kind):
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return f"cict-{kind}-{stamp}.tar.gz"
+
+
+def _export_mariadb(target, dest_tar):
+    base = _require_target(target)
+    if not _service_was_running("cict-mariadb"):
+        raise DataError("MariaDB 未在运行，无法导出。请先在服务页启动 mariadb")
+    fd, name = tempfile.mkstemp(prefix="cict-mariadb-", suffix=".sql")
+    os.close(fd)
+    sql = Path(name)
+    try:
+        with sql.open("wb") as out:
+            proc = _run(
+                ["docker", "compose", "exec", "-T", "mariadb", "sh", "-c", _MARIADB_DUMP_CMD],
+                cwd=base, timeout=3600, stdout=out,
+            )
+        if proc.returncode != 0:
+            raise DataError(f"mariadb-dump 失败: {_tail(proc.stderr or proc.stdout)}")
+        if not _dump_looks_valid(sql):
+            raise DataError("mariadb-dump 没有产出有效的 SQL 备份")
+        manifest = _base_manifest("mariadb", "sql")
+        manifest["payload"] = "dump.sql"
+        manifest["payload_sha256"] = _sha256_file(sql)
+        with tarfile.open(dest_tar, "w:gz") as tar:
+            _add_manifest(tar, manifest)
+            tar.add(sql, arcname="dump.sql", recursive=False)
+    finally:
+        sql.unlink(missing_ok=True)
+
+
+def _import_mariadb(target, extract: Path, manifest):
+    sql = extract / "dump.sql"
+    if not sql.is_file():
+        raise DataError("备份中缺少 dump.sql")
+    if _sha256_file(sql) != manifest.get("payload_sha256"):
+        raise DataError("备份校验失败（dump.sql 与 manifest 不一致）")
+    base = _require_target(target)
+    if not _service_was_running("cict-mariadb"):
+        raise DataError("MariaDB 未在运行，无法导入。请先在服务页启动 mariadb")
+    cict_running = _service_was_running("cict-app")
+
+    def work():
+        with sql.open("rb") as handle:
+            proc = _run(
+                ["docker", "compose", "exec", "-T", "mariadb", "sh", "-c", _MARIADB_RESTORE_CMD],
+                cwd=base, timeout=3600, stdin=handle,
+            )
+        if proc.returncode != 0:
+            raise DataError(f"mariadb 导入失败: {_tail(proc.stderr or proc.stdout)}")
+
+    _with_service_stopped(base, "cict", "cict-app", work)
+    if cict_running:
+        return "已用备份覆盖同名数据库，并重新启动 cict"
+    return "已用备份覆盖同名数据库"
+
+
+def _export_volume(target, kind, dest_tar):
+    base = _require_target(target)
+    spec = VOLUME_KINDS[kind]
+    root = base / spec["rel"]
+    if not root.is_dir():
+        raise DataError(f"找不到 {spec['rel']}，请确认这项数据目录已经初始化")
+
+    def work():
+        digest, count = _tree_fingerprint(root)
+        manifest = _base_manifest(kind, "volume")
+        manifest["volume"] = spec["rel"]
+        manifest["payload_sha256"] = digest
+        manifest["file_count"] = count
+        with tarfile.open(dest_tar, "w:gz") as tar:
+            _add_manifest(tar, manifest)
+            _add_dir(tar, "volume")
+            _add_tree(tar, root, "volume")
+
+    _with_service_stopped(base, spec["service"], spec["container"], work)
+
+
+def _import_volume(target, kind, extract: Path, manifest):
+    base = _require_target(target)
+    spec = VOLUME_KINDS[kind]
+    if manifest.get("volume") != spec["rel"]:
+        raise DataError("备份与目标数据目录不一致")
+    src = extract / "volume"
+    if not src.is_dir():
+        if manifest.get("file_count") == 0:
+            src.mkdir()
+        else:
+            raise DataError("备份中缺少数据目录")
+    digest, count = _tree_fingerprint(src)
+    if digest != manifest.get("payload_sha256") or count != manifest.get("file_count"):
+        raise DataError("备份校验失败（持久化文件与 manifest 不一致）")
+    dest = base / spec["rel"]
+
+    def work():
+        replace_volume(dest, src)
+
+    _with_service_stopped(base, spec["service"], spec["container"], work)
+    return f"已用备份替换 {spec['rel']}，并重新处理 {spec['service']} 的运行状态"
+
+
+def _export_rustfs(target, dest_tar):
+    _require_target(target)
+    client = _pike_client(target)
+    if not _bucket_exists(client):
+        raise DataError("存储桶 pike 不存在。安装完成时会自动创建；也可按部署文档手工创建后再导出")
+    keys = _list_pike(client)
+    records = []
+    with tarfile.open(dest_tar, "w:gz") as tar:
+        for index, key in enumerate(keys, start=1):
+            fd, name = tempfile.mkstemp(prefix="cict-obj-")
+            os.close(fd)
+            obj_path = Path(name)
+            try:
+                status, body, headers = client.request(
+                    "GET", _object_uri(key), dest_path=str(obj_path), timeout=600)
+                if status != 200:
+                    raise DataError(f"下载对象失败 {key}: {_s3_error(status, body)}")
+                digest = _sha256_file(obj_path)
+                content_type = _safe_content_type(headers.get("Content-Type") if headers else "")
+                member = f"objects/{index:06d}"
+                tar.add(obj_path, arcname=member, recursive=False)
+                records.append({
+                    "key": key,
+                    "member": member,
+                    "size": obj_path.stat().st_size,
+                    "content_type": content_type,
+                    "sha256": digest,
+                })
+            finally:
+                obj_path.unlink(missing_ok=True)
+        raw = (json.dumps(records, ensure_ascii=False) + "\n").encode()
+        manifest = _base_manifest("rustfs", "s3")
+        manifest["bucket"] = PIKE_BUCKET
+        manifest["object_count"] = len(records)
+        manifest["payload_sha256"] = hashlib.sha256(raw).hexdigest()
+        _add_bytes(tar, "objects.json", raw)
+        _add_manifest(tar, manifest)
+
+
+def _member_file(extract: Path, member):
+    if not re.fullmatch(r"objects/\d{6}", member or ""):
+        raise DataError("备份对象清单非法")
+    path = (extract / member).resolve()
+    if path.parent != (extract / "objects").resolve() or not path.is_file():
+        raise DataError("备份对象路径非法")
+    return path
+
+
+def _import_rustfs(target, extract: Path, manifest):
+    if manifest.get("bucket") != PIKE_BUCKET:
+        raise DataError("备份不是存储桶 pike")
+    meta_path = extract / "objects.json"
+    if not meta_path.is_file():
+        raise DataError("备份中缺少 objects.json")
+    raw = meta_path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != manifest.get("payload_sha256"):
+        raise DataError("备份校验失败（objects.json 与 manifest 不一致）")
+    try:
+        objects = json.loads(raw.decode("utf-8"))
+    except json.JSONDecodeError as exc:
+        raise DataError("objects.json 无法解析") from exc
+    if not isinstance(objects, list) or len(objects) != manifest.get("object_count"):
+        raise DataError("备份校验失败（对象数量与 manifest 不一致）")
+    _require_target(target)
+    client = _pike_client(target)
+    _ensure_bucket(client)
+    seen = set()
+    for obj in objects:
+        if not isinstance(obj, dict):
+            raise DataError("备份对象清单非法")
+        key = obj.get("key")
+        if key in seen:
+            raise DataError(f"备份中有重复对象: {key}")
+        path = _member_file(extract, obj.get("member"))
+        if path.stat().st_size != obj.get("size") or _sha256_file(path) != obj.get("sha256"):
+            raise DataError(f"对象校验失败: {key}")
+        status, body, _headers = client.request(
+            "PUT", _object_uri(key), body_path=str(path), payload_hash=obj.get("sha256"),
+            content_type=_safe_content_type(obj.get("content_type")), timeout=600,
+        )
+        if status not in (200, 204):
+            raise DataError(f"写回对象失败 {key}: {_s3_error(status, body)}")
+        seen.add(key)
+    removed = 0
+    for key in _list_pike(client):
+        if key in seen:
+            continue
+        status, body, _headers = client.request("DELETE", _object_uri(key), timeout=120)
+        if status not in (200, 204, 404):
+            raise DataError(f"删除多余对象失败 {key}: {_s3_error(status, body)}")
+        removed += 1
+    return f"已把 {len(seen)} 个对象写回存储桶 pike（同名 key 已覆盖），并删除备份中不存在的 {removed} 个对象"
+
+
+def export_data(target, kind):
+    if kind not in DATA_KIND_ORDER:
+        return None, None, "未知的数据类型"
+    if JOB.running:
+        return None, None, "已有任务在运行，请等它结束"
+    if not DATA_LOCK.acquire(blocking=False):
+        return None, None, "已有数据导出或导入在进行"
+    path = None
+    try:
+        fd, name = tempfile.mkstemp(prefix=f"cict-{kind}-", suffix=".tar.gz")
+        os.close(fd)
+        path = Path(name)
+        if kind == "mariadb":
+            _export_mariadb(target, path)
+        elif kind in VOLUME_KINDS:
+            _export_volume(target, kind, path)
+        else:
+            _export_rustfs(target, path)
+        return path, _export_filename(kind), None
+    except DataError as exc:
+        if path is not None:
+            path.unlink(missing_ok=True)
+        return None, None, str(exc)
+    except Exception as exc:  # noqa: BLE001
+        if path is not None:
+            path.unlink(missing_ok=True)
+        return None, None, f"导出失败: {exc}"
+    finally:
+        DATA_LOCK.release()
+
+
+def import_data(target, kind, upload_path):
+    if kind not in DATA_KIND_ORDER:
+        return {"ok": False, "error": "未知的数据类型"}
+    if JOB.running:
+        return {"ok": False, "error": "已有任务在运行，请等它结束"}
+    if not DATA_LOCK.acquire(blocking=False):
+        return {"ok": False, "error": "已有数据导出或导入在进行"}
+    extract = None
+    try:
+        extract = Path(tempfile.mkdtemp(prefix="cict-import-"))
+        manifest = _extract_archive(upload_path, extract)
+        if manifest.get("kind") != kind:
+            other = DATA_KINDS[manifest["kind"]]["label"]
+            return {"ok": False, "error": f"这个文件是{other}的备份，不能导入到{DATA_KINDS[kind]['label']}"}
+        if kind == "mariadb":
+            note = _import_mariadb(target, extract, manifest)
+        elif kind in VOLUME_KINDS:
+            note = _import_volume(target, kind, extract, manifest)
+        else:
+            note = _import_rustfs(target, extract, manifest)
+        return {"ok": True, "note": note, "overwrite": DATA_KINDS[kind]["overwrite"]}
+    except DataError as exc:
+        return {"ok": False, "error": str(exc)}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"导入失败: {exc}"}
+    finally:
+        if extract is not None:
+            shutil.rmtree(extract, ignore_errors=True)
+        DATA_LOCK.release()
+
+
 # ===== HTTP 服务 =====
 HTML = r"""<!DOCTYPE html>
 <html lang="zh"><head><meta charset="utf-8">
@@ -792,6 +1679,7 @@ HTML = r"""<!DOCTYPE html>
  textarea.mod{border-color:#f59e0b;background:#fffbeb}
  .hint{font-size:12px;color:#6b7280;margin-top:10px;line-height:1.7}
  .warnbox{background:#fffbeb;border:1px solid #fcd34d;color:#92400e;font-size:12px;padding:8px 12px;border-radius:6px;margin-top:10px;display:none}
+ .warnbox.show{display:block}
  #drawer{position:fixed;left:0;right:0;bottom:0;background:#111827;color:#e5e7eb;z-index:40}
  #drawer .bar{display:flex;gap:10px;align-items:center;padding:8px 24px;cursor:pointer;font-size:13px}
  #drawer pre{background:#0b1021;color:#d1fae5;font-size:12px;line-height:1.5;padding:12px 24px;height:240px;
@@ -809,7 +1697,8 @@ HTML = r"""<!DOCTYPE html>
  <span class="badge" id="ver" style="margin-left:auto"></span></header>
 <nav><button class="active" data-tab="overview">① 概览</button>
  <button data-tab="cfg">② 配置</button><button data-tab="upgrade">③ 升级</button>
- <button data-tab="status">④ 服务</button><button data-tab="logs">⑤ 日志</button></nav>
+ <button data-tab="status">④ 服务</button><button data-tab="logs">⑤ 日志</button>
+ <button data-tab="data">⑥ 数据</button></nav>
 <main>
 
 <section id="tab-overview">
@@ -919,6 +1808,14 @@ HTML = r"""<!DOCTYPE html>
  </div>
 </section>
 
+<section id="tab-data" style="display:none">
+ <div class="card"><h2>数据导出与导入</h2>
+  <div class="hint">分别取出 MariaDB 数据、Redis 持久化、RabbitMQ 持久化、RustFS 桶 pike 的文件。
+   四类分开导出、分开导入，文件是本页生成的 .tar.gz，不能交叉导入。导入会覆盖下面黄框里写明的内容，请先导出一份当前数据。</div>
+ </div>
+ <div id="data-cards"></div>
+</section>
+
 </main>
 <div id="drawer"><div class="bar" onclick="toggleDrawerBody()">
  <b>任务输出</b><span id="job-state" class="hint" style="color:#9ca3af;margin:0"></span>
@@ -949,9 +1846,10 @@ const RANDOM_BYTES={MARIADB_ROOT_PASSWORD:24,MARIADB_PASSWORD:24,REDIS_PASSWORD:
 function rnd(n){const a=new Uint8Array(n);crypto.getRandomValues(a);return[...a].map(b=>b.toString(16).padStart(2,'0')).join('')}
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{
  document.querySelectorAll('nav button').forEach(x=>x.classList.remove('active'));b.classList.add('active');
- ['overview','cfg','upgrade','status','logs'].forEach(t=>$('tab-'+t).style.display=t===b.dataset.tab?'':'none');
+ ['overview','cfg','upgrade','status','logs','data'].forEach(t=>$('tab-'+t).style.display=t===b.dataset.tab?'':'none');
  if(b.dataset.tab==='overview')loadOverview();
- if(b.dataset.tab==='status')loadServices();});
+ if(b.dataset.tab==='status')loadServices();
+ if(b.dataset.tab==='data')loadDataKinds();});
 function field(k,label,val,secret){return `<div class="field"><label>${label}</label><div class="row">
  <input id="k:${k}" type="${secret?'password':'text'}" value="${String(val).replace(/"/g,'&quot;')}" autocomplete="off">
  ${secret?`<button class="mini" onclick="fillRandom('${k}')">随机</button>`:''}</div></div>`}
@@ -990,7 +1888,56 @@ async function load(){
    +field('tag','版本号（升级后端时必填）',CFG.tag||'',false);}
  $('log-svc').innerHTML=[['mariadb','MariaDB'],['redis','Redis'],['rabbitmq','RabbitMQ'],
   ['rustfs','RustFS'],['cict','CICT 后端'],['nginx','Nginx']].map(([v,l])=>`<option value="${v}">${l}</option>`).join('');
- bindInputs();loadTargetFiles();refreshJob();if(!timer)startPoll();}
+ bindInputs();loadTargetFiles();loadDataKinds();refreshJob();if(!timer)startPoll();}
+let DATA_KINDS=[];
+async function loadDataKinds(){
+ const r=await(await api('/api/data/kinds')).json();
+ if(!r.ok)return;
+ DATA_KINDS=r.kinds;
+ const box=$('data-cards'); box.innerHTML='';
+ for(const k of r.kinds){
+  box.insertAdjacentHTML('beforeend', `<div class="card"><h2>${k.label}</h2>
+   <div class="hint">${k.summary}</div>
+   <div class="warnbox show"><b>导入会覆盖：</b>${k.overwrite}</div>
+   <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px;align-items:center">
+    <button class="btn" id="ex-${k.id}" onclick="exportData('${k.id}')">导出</button>
+    <div class="up" style="margin:0;flex:1">导入本页导出的 .tar.gz：
+     <input type="file" id="im-${k.id}" accept=".gz,.tgz,application/gzip"></div>
+    <button class="btn orange" id="imbtn-${k.id}" onclick="importData('${k.id}')">导入并覆盖</button>
+   </div></div>`)}}
+async function exportData(kind){
+ const btn=$('ex-'+kind); btn.disabled=true;
+ toast('正在导出，数据量大时请稍候');
+ try{
+  const r=await api('/api/data/export?kind='+encodeURIComponent(kind));
+  const ct=r.headers.get('Content-Type')||'';
+  if(!r.ok||ct.includes('application/json')){
+   const j=await r.json(); toast(j.error||'导出失败', false); return}
+  const blob=await r.blob();
+  let name='cict-'+kind+'.tar.gz';
+  const m=/filename="([^"]+)"/.exec(r.headers.get('Content-Disposition')||'');
+  if(m)name=m[1];
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(blob); a.download=name; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(()=>URL.revokeObjectURL(a.href), 2000);
+  toast('已开始下载 '+name);
+ }catch(e){ toast('导出失败', false) }
+ finally{ btn.disabled=false }}
+async function importData(kind){
+ const input=$('im-'+kind);
+ const f=input.files[0]; if(!f)return toast('请先选择备份文件', false);
+ const meta=DATA_KINDS.find(k=>k.id===kind);
+ const warn=meta?meta.overwrite:'导入会覆盖现有数据';
+ if(!confirm(warn+String.fromCharCode(10)+String.fromCharCode(10)+'确定导入并覆盖？此操作不能自动撤销。'))return;
+ const btn=$('imbtn-'+kind); btn.disabled=true;
+ toast('正在导入，请勿关闭页面');
+ try{
+  const r=await(await api('/api/data/import?kind='+encodeURIComponent(kind),{method:'POST',body:f})).json();
+  if(!r.ok)return toast('导入失败: '+r.error, false);
+  toast(r.note||'导入完成');
+  input.value='';
+ }catch(e){ toast('导入失败', false) }
+ finally{ btn.disabled=false }}
 async function saveEnv(){
  if(document.querySelectorAll('input.bad').length)return toast('有红框标注的不合法取值，请先修正',false);
  const body={target_dir:collect().target_dir||'',values:collect()};
@@ -1158,6 +2105,33 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_file(self, path, filename):
+        data_path = Path(path)
+        size = data_path.stat().st_size
+        self.send_response(200)
+        self.send_header("Content-Type", "application/gzip")
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.send_header("Content-Length", str(size))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        with data_path.open("rb") as handle:
+            try:
+                shutil.copyfileobj(handle, self.wfile, length=1 << 20)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    def _export_download(self, query):
+        kind = (query.get("kind") or [""])[0]
+        target = current_target((query.get("target_dir") or [None])[0])
+        path, filename, err = export_data(target, kind)
+        if err:
+            self._json({"ok": False, "error": err})
+            return
+        try:
+            self._send_file(path, filename)
+        finally:
+            Path(path).unlink(missing_ok=True)
+
     def _forbidden(self):
         self._json({"error": "unauthorized: 缺少或错误的访问令牌（X-Token 头或 ?token=）"}, 401)
 
@@ -1242,6 +2216,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json(target_files_read(current_target((query.get("target_dir") or [None])[0])))
         elif path == "/api/update/check":
             self._json(update_check())
+        elif path == "/api/data/kinds":
+            self._json(data_catalog())
+        elif path == "/api/data/export":
+            self._export_download(query)
         else:
             self._json({"error": "not found"}, 404)
 
@@ -1319,6 +2297,17 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(update_apply_file(temp))
                 finally:
                     os.unlink(temp)
+        elif path == "/api/data/import":
+            kind = (query.get("kind") or [""])[0]
+            target = current_target((query.get("target_dir") or [None])[0])
+            temp, err = self.stream_body_to_file(MAX_UPLOAD["data"])
+            if err:
+                self._json({"ok": False, "error": err})
+                return
+            try:
+                self._json(import_data(target, kind, temp))
+            finally:
+                os.unlink(temp)
         else:
             self._json({"error": "not found"}, 404)
 
@@ -1381,6 +2370,8 @@ class Handler(BaseHTTPRequestHandler):
     def start_install(self, payload):
         if os.geteuid() != 0:
             return {"ok": False, "error": "本程序未以 sudo/root 运行，install.sh 需要 root"}
+        if DATA_LOCK.locked():
+            return {"ok": False, "error": "数据导出或导入正在进行，请等它结束"}
         if JOB.running:
             return {"ok": False, "error": "已有任务在运行"}
         target = payload.get("target_dir") or current_target()
