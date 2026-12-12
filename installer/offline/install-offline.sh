@@ -443,7 +443,9 @@ compile_redis() {
   src="$WORK/redis-src"
   rm -rf "$src"
   mkdir -p "$src"
-  tar -xzf "$archive" -C "$src" --no-absolute-names
+  # 不传 --no-absolute-names。Ubuntu 22.04/24.04 的 tar 都不认识这个参数，
+  # 默认已经去掉成员名开头的 /，官方源码包也是相对路径。
+  tar -xzf "$archive" -C "$src"
   [[ -d "$src/redis-${REDIS_VERSION}" ]] || die "Redis 源码目录不存在"
   log "编译 Redis ${REDIS_VERSION}..."
   make -C "$src/redis-${REDIS_VERSION}" -j "$JOBS" USE_SYSTEMD=yes
@@ -578,7 +580,7 @@ compile_nginx() {
   src="$WORK/nginx-src"
   rm -rf "$src"
   mkdir -p "$src"
-  tar -xzf "$archive" -C "$src" --no-absolute-names
+  tar -xzf "$archive" -C "$src"
   [[ -d "$src/nginx-${NGINX_VERSION}" ]] || die "Nginx 源码目录不存在"
   log "编译 Nginx ${NGINX_VERSION}..."
   (
