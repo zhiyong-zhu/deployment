@@ -989,7 +989,11 @@ preflight() {
   [[ -f "$SCRIPT_DIR/sources/redis/redis-${REDIS_VERSION}.tar.gz" ]] || die "缺少 Redis 源码包"
   [[ -f "$SCRIPT_DIR/sources/nginx/nginx-${NGINX_VERSION}.tar.gz" ]] || die "缺少 Nginx 源码包"
   log "校验离线包..."
-  ( cd "$SCRIPT_DIR" && sha256sum -c manifest.sha256 ) || die "离线包校验失败"
+  # Packages 与 Packages.gz 会在安装时改成绝对路径，不参与重复校验。
+  (
+    cd "$SCRIPT_DIR"
+    grep -Ev '[[:space:]]\./deb-repo/Packages(\.gz)?$' manifest.sha256 | sha256sum -c -
+  ) || die "离线包校验失败"
   install -d /data /data/app
   local avail_kb avail_gb
   avail_kb="$(df -Pk /data | awk 'NR==2 {print $4}')"
@@ -1083,6 +1087,7 @@ PY
   mode="$(stat -c '%a' "$repo/Packages")"
   [[ "$mode" == "644" ]] || die "Packages 权限是 ${mode}，应为 644"
   grep -qx "Filename: ${repo}/dummy.deb" "$repo/Packages" || die "Filename 未改成绝对路径: $(cat "$repo/Packages")"
+  gzip -dc "$repo/Packages.gz" | grep -qx "Filename: ${repo}/dummy.deb" || die "Packages.gz 仍是相对 Filename"
   printf 'Package: dummy2\nFilename: other.deb\n' | gzip -c > "$repo/Packages.gz"
   prepare_offline_deb_repo "$repo" 1
   grep -qx "Filename: ${repo}/other.deb" "$repo/Packages" || die "未改写不带 ./ 的 Filename"

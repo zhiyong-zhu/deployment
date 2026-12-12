@@ -35,13 +35,13 @@ ALL_PACKAGES=(
 )
 
 # 从 Packages.gz 写出未压缩的 Packages，权限 644。
-# absolutize 为 1 时，把相对 Filename 改成该 deb-repo 下的绝对路径。
-# dpkg-scanpackages 写出的是 Filename: ./foo.deb。file: 仓库在目标机上若仍是相对路径，
-# apt 会把相对名交给 dpkg，报 "Pathname to install is not absolute"。
+# absolutize 为 1 时，把相对 Filename 改成该 deb-repo 下的绝对路径，并写回 Packages.gz。
+# apt 优先使用 Packages.gz。只改未压缩的 Packages 时，dpkg 仍会拿到
+# tar_….deb 这种相对路径，报 "Pathname to install is not absolute"。
 prepare_offline_deb_repo() {
   local repo="$1"
   local absolutize="${2:-0}"
-  local tmp abs f
+  local tmp abs f gz
   [[ -f "$repo/Packages.gz" ]] || return 0
   tmp="$(mktemp "${repo}/Packages.XXXXXX")"
   gzip -dc "$repo/Packages.gz" > "$tmp"
@@ -65,6 +65,10 @@ prepare_offline_deb_repo() {
       esac
     done < "$tmp"
     mv -f "$abs" "$tmp"
+    gz="$(mktemp "${repo}/Packages.gz.XXXXXX")"
+    gzip -9c "$tmp" > "$gz"
+    chmod 644 "$gz"
+    mv -f "$gz" "$repo/Packages.gz"
   fi
   chmod 644 "$tmp"
   mv -f "$tmp" "$repo/Packages"
