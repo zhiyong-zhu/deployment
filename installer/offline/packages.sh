@@ -33,3 +33,41 @@ ALL_PACKAGES=(
   "${ERLANG_PACKAGES[@]}"
   "${RABBIT_PACKAGES[@]}"
 )
+
+# 从 Packages.gz 写出未压缩的 Packages，权限 644。
+# relativize 为 1 时，把 Filename 收成 ./文件名，并写回 Packages.gz。
+# apt 的 file: 源会把仓库 URI 和 Filename 直接拼接。Filename 若是绝对路径，
+# 取包路径会变成「仓库目录 + 绝对路径」，报 File not found。
+# 相对路径 ./xxx.deb 时，apt 把 deb 复制到 /var/cache/apt/archives/，dpkg 拿到绝对路径。
+# apt 优先读 Packages.gz，所以两份索引都要改。
+prepare_offline_deb_repo() {
+  local repo="$1"
+  local relativize="${2:-0}"
+  local tmp rel f base gz
+  [[ -f "$repo/Packages.gz" ]] || return 0
+  tmp="$(mktemp "${repo}/Packages.XXXXXX")"
+  gzip -dc "$repo/Packages.gz" > "$tmp"
+  if [[ "$relativize" == 1 ]]; then
+    rel="$(mktemp "${repo}/Packages.rel.XXXXXX")"
+    : > "$rel"
+    while IFS= read -r f || [[ -n "$f" ]]; do
+      case "$f" in
+        "Filename: "*)
+          f="${f#Filename: }"
+          base="${f##*/}"
+          printf 'Filename: ./%s\n' "$base" >> "$rel"
+          ;;
+        *)
+          printf '%s\n' "$f" >> "$rel"
+          ;;
+      esac
+    done < "$tmp"
+    mv -f "$rel" "$tmp"
+    gz="$(mktemp "${repo}/Packages.gz.XXXXXX")"
+    gzip -9c "$tmp" > "$gz"
+    chmod 644 "$gz"
+    mv -f "$gz" "$repo/Packages.gz"
+  fi
+  chmod 644 "$tmp"
+  mv -f "$tmp" "$repo/Packages"
+}

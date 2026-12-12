@@ -222,6 +222,8 @@ log "生成本地 apt 索引..."
   cd "$BUNDLE_DIR/deb-repo"
   dpkg-scanpackages . /dev/null | gzip -9c > Packages.gz
 )
+# 同时留下未压缩 Packages。Filename 保持 ./文件名，安装时不再改成绝对路径。
+prepare_offline_deb_repo "$BUNDLE_DIR/deb-repo" 0
 
 sha256_of() { sha256sum "$1" | awk '{print $1}'; }
 
