@@ -279,7 +279,10 @@ install_debs() {
   offline_apt_opts "$list" "$empty"
   log "从离线仓库安装 deb（不访问网络源）..."
   apt-get "${OFFLINE_APT_OPTS[@]}" update
-  apt-get "${OFFLINE_APT_OPTS[@]}" install -y --no-download "${ALL_PACKAGES[@]}"
+  # 不能加 --no-download。那个开关让 apt 不去 file: 仓库取 deb，
+  # dpkg 只会拿到文件名，报 Pathname to install is not absolute。
+  # 源列表里只有本地 file: 仓库，这次“下载”是本机复制。
+  apt-get "${OFFLINE_APT_OPTS[@]}" install -y "${ALL_PACKAGES[@]}"
   hash -r || true
 }
 
