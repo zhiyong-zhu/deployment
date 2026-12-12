@@ -35,36 +35,34 @@ ALL_PACKAGES=(
 )
 
 # 从 Packages.gz 写出未压缩的 Packages，权限 644。
-# absolutize 为 1 时，把相对 Filename 改成该 deb-repo 下的绝对路径，并写回 Packages.gz。
-# apt 优先使用 Packages.gz。只改未压缩的 Packages 时，dpkg 仍会拿到
-# tar_….deb 这种相对路径，报 "Pathname to install is not absolute"。
+# relativize 为 1 时，把 Filename 收成 ./文件名，并写回 Packages.gz。
+# apt 的 file: 源会把仓库 URI 和 Filename 直接拼接。Filename 若是绝对路径，
+# 取包路径会变成「仓库目录 + 绝对路径」，报 File not found。
+# 相对路径 ./xxx.deb 时，apt 把 deb 复制到 /var/cache/apt/archives/，dpkg 拿到绝对路径。
+# apt 优先读 Packages.gz，所以两份索引都要改。
 prepare_offline_deb_repo() {
   local repo="$1"
-  local absolutize="${2:-0}"
-  local tmp abs f gz
+  local relativize="${2:-0}"
+  local tmp rel f base gz
   [[ -f "$repo/Packages.gz" ]] || return 0
   tmp="$(mktemp "${repo}/Packages.XXXXXX")"
   gzip -dc "$repo/Packages.gz" > "$tmp"
-  if [[ "$absolutize" == 1 ]]; then
-    abs="$(mktemp "${repo}/Packages.abs.XXXXXX")"
-    : > "$abs"
+  if [[ "$relativize" == 1 ]]; then
+    rel="$(mktemp "${repo}/Packages.rel.XXXXXX")"
+    : > "$rel"
     while IFS= read -r f || [[ -n "$f" ]]; do
       case "$f" in
         "Filename: "*)
           f="${f#Filename: }"
-          f="${f#./}"
-          case "$f" in
-            /*) ;;
-            *) f="${repo}/${f}" ;;
-          esac
-          printf 'Filename: %s\n' "$f" >> "$abs"
+          base="${f##*/}"
+          printf 'Filename: ./%s\n' "$base" >> "$rel"
           ;;
         *)
-          printf '%s\n' "$f" >> "$abs"
+          printf '%s\n' "$f" >> "$rel"
           ;;
       esac
     done < "$tmp"
-    mv -f "$abs" "$tmp"
+    mv -f "$rel" "$tmp"
     gz="$(mktemp "${repo}/Packages.gz.XXXXXX")"
     gzip -9c "$tmp" > "$gz"
     chmod 644 "$gz"

@@ -279,6 +279,8 @@ install_debs() {
   offline_apt_opts "$list" "$empty"
   log "从离线仓库安装 deb（不访问网络源）..."
   apt-get "${OFFLINE_APT_OPTS[@]}" update
+  # Filename 必须是 ./xxx.deb。写成绝对路径时，apt 会拼成
+  # file:仓库目录//绝对路径，报 File not found。
   # 不能加 --no-download。那个开关让 apt 不去 file: 仓库取 deb，
   # dpkg 只会拿到文件名，报 Pathname to install is not absolute。
   # 源列表里只有本地 file: 仓库，这次“下载”是本机复制。
@@ -992,7 +994,7 @@ preflight() {
   [[ -f "$SCRIPT_DIR/sources/redis/redis-${REDIS_VERSION}.tar.gz" ]] || die "缺少 Redis 源码包"
   [[ -f "$SCRIPT_DIR/sources/nginx/nginx-${NGINX_VERSION}.tar.gz" ]] || die "缺少 Nginx 源码包"
   log "校验离线包..."
-  # Packages 与 Packages.gz 会在安装时改成绝对路径，不参与重复校验。
+  # Packages 与 Packages.gz 会在安装时把 Filename 收成 ./文件名，不参与重复校验。
   (
     cd "$SCRIPT_DIR"
     grep -Ev '[[:space:]]\./deb-repo/Packages(\.gz)?$' manifest.sha256 | sha256sum -c -
@@ -1089,14 +1091,15 @@ PY
   [[ -f "$repo/Packages" ]] || die "只有 Packages.gz 时未生成 Packages"
   mode="$(stat -c '%a' "$repo/Packages")"
   [[ "$mode" == "644" ]] || die "Packages 权限是 ${mode}，应为 644"
-  grep -qx "Filename: ${repo}/dummy.deb" "$repo/Packages" || die "Filename 未改成绝对路径: $(cat "$repo/Packages")"
-  gzip -dc "$repo/Packages.gz" | grep -qx "Filename: ${repo}/dummy.deb" || die "Packages.gz 仍是相对 Filename"
+  grep -qx "Filename: ./dummy.deb" "$repo/Packages" || die "相对 Filename 被改坏: $(cat "$repo/Packages")"
+  gzip -dc "$repo/Packages.gz" | grep -qx "Filename: ./dummy.deb" || die "Packages.gz 的 Filename 不是相对路径"
   printf 'Package: dummy2\nFilename: other.deb\n' | gzip -c > "$repo/Packages.gz"
   prepare_offline_deb_repo "$repo" 1
-  grep -qx "Filename: ${repo}/other.deb" "$repo/Packages" || die "未改写不带 ./ 的 Filename"
+  grep -qx "Filename: ./other.deb" "$repo/Packages" || die "未给 Filename 补上 ./"
   printf 'Package: dummy3\nFilename: /already/abs.deb\n' | gzip -c > "$repo/Packages.gz"
   prepare_offline_deb_repo "$repo" 1
-  grep -qx "Filename: /already/abs.deb" "$repo/Packages" || die "已是绝对路径的 Filename 被改坏"
+  grep -qx "Filename: ./abs.deb" "$repo/Packages" || die "绝对路径 Filename 未收成 ./文件名: $(cat "$repo/Packages")"
+  gzip -dc "$repo/Packages.gz" | grep -qx "Filename: ./abs.deb" || die "Packages.gz 仍保留绝对路径"
   offline_apt_opts /tmp/cict-sources.list /tmp/cict-empty
   joined=" ${OFFLINE_APT_OPTS[*]} "
   [[ "$joined" == *"Acquire::Languages=none"* ]] || die "未关闭 apt 翻译索引"

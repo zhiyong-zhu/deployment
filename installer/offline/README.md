@@ -73,7 +73,16 @@ sudo ./install-offline.sh
 
 脚本不启用 UFW，避免锁死非标准 SSH 端口。确认 SSH 端口后，按网络策略手工放行 `80/tcp`。MariaDB、Redis、RabbitMQ、RustFS 和后端默认只听 `127.0.0.1`。
 
-已经解压、里面仍是旧 `install-offline.sh` 的包，不必重打 tar。把本目录更新后的 `install-offline.sh` 和 `packages.sh` 拷进解压目录再执行即可。脚本会从 `Packages.gz` 写出权限 644 的 `Packages`，把绝对路径写回 `Packages.gz`，并用 `Acquire::Languages=none` 与 `APT::Sandbox::User=root` 调用 apt。安装不能加 `--no-download`，否则 apt 不会从本地仓库取 deb。也不要 `apt install ./*.deb`：仓库里有互相冲突的可选包（`make` 与 `make-guile`、`cron` 与 `bcron` 等），只能按脚本里的包名安装。
+索引里的 `Filename` 必须是 `./xxx.deb`。apt 会把 `file:` 仓库目录和 `Filename` 拼在一起；如果 `Filename` 已经是绝对路径，取包路径会变成「仓库目录 + 绝对路径」，报 `File not found`。安装不能加 `--no-download`，否则 apt 不去本地仓库取 deb，dpkg 只会拿到文件名。也不要 `apt install ./*.deb`：仓库里有互相冲突的可选包（`make` 与 `make-guile`、`cron` 与 `bcron` 等），只能按脚本里的包名安装。
+
+已经解压、并且索引曾被改成绝对路径的包，在解压目录的上一级路径是 `/home` 时，先补一条软链接再安装：
+
+```bash
+sudo ln -sfn /home /home/testuser/cict-direct-offline/deb-repo/home
+sudo ./install-offline.sh
+```
+
+软链接让被拼出来的路径重新指回真正的 deb。更新后的脚本会在安装前把 `Filename` 收成 `./文件名`，新包不需要这条软链接。
 
 ## 没有 JAR / 前端
 
