@@ -192,8 +192,9 @@ fail_service() {
 }
 
 write_secrets() {
-  local tmp
+  local tmp old_umask
   install -d -m 0750 /etc/cict
+  old_umask="$(umask)"
   umask 077
   tmp="$(mktemp /etc/cict/secrets.env.XXXXXX)"
   {
@@ -206,6 +207,7 @@ write_secrets() {
   } > "$tmp"
   chmod 600 "$tmp"
   mv -f "$tmp" /etc/cict/secrets.env
+  umask "$old_umask"
 }
 
 load_secrets() {
@@ -340,6 +342,7 @@ long_query_time=2
 innodb_ft_min_token_size=4
 ft_min_word_len=4
 EOF
+  chmod 644 /etc/mysql/mariadb.conf.d/server.cnf
 }
 
 write_apparmor() {
@@ -397,7 +400,14 @@ install_mariadb() {
   local target="/data/db/mysql" initialized=0 line mode dir
   if [[ -d "$target/mysql" ]]; then
     initialized=1
-    systemctl start mariadb
+    # 先前若在 umask 077 下写出 server.cnf，mysql 用户读不到，服务会退回
+    # /var/lib/mysql。先放开读权限再重启，再核对实际参数。
+    if [[ -f /etc/mysql/mariadb.conf.d/server.cnf ]]; then
+      chmod 644 /etc/mysql/mariadb.conf.d/server.cnf
+      systemctl restart mariadb
+    else
+      systemctl start mariadb
+    fi
     wait_mariadb
     line="$(mariadb --protocol=socket -Nse 'SELECT @@lower_case_table_names, @@datadir;')"
     mode="${line%%[[:space:]]*}"
@@ -551,6 +561,8 @@ listeners.tcp.default = 127.0.0.1:5672
 management.tcp.ip = 127.0.0.1
 management.tcp.port = 15672
 EOF
+  chown root:rabbitmq /etc/rabbitmq/rabbitmq.conf
+  chmod 644 /etc/rabbitmq/rabbitmq.conf
   systemctl restart rabbitmq-server || fail_service rabbitmq-server
   wait_rabbit
   log "RabbitMQ 已就绪"
