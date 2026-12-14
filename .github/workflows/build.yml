@@ -20,7 +20,7 @@ jobs:
       - name: Shell 语法（bash -n）
         run: |
           shopt -s nullglob
-          for f in deploy/bundle/*.sh installer/*.sh installer/offline/*.sh; do
+          for f in deploy/bundle/*.sh installer/*.sh installer/offline/*.sh deploy/gui/remote-scripts/*.sh; do
             echo "checking $f"; bash -n "$f"
           done
           bash installer/offline/build-offline.sh --help | head -1 | grep -q "用法"
@@ -86,6 +86,7 @@ jobs:
           ./deploy/bundle/make-portable.sh
           # 自解压链路自测：--help 应输出安装脚本用法
           ./deploy/bundle/dist/cict-installer.run --help | head -1 | grep -q "用法"
+          ./deploy/bundle/dist/cict-installer.run --help | grep -q -- "--profiles"
       - name: 上传构建产物
         uses: actions/upload-artifact@v4
         with:

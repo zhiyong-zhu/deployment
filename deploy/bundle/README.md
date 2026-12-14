@@ -30,15 +30,18 @@ install.cmd -AppJar D:\pkg\cict.jar -Frontend D:\pkg\dist.zip -Tag 2.1.2
 
 ## 单文件便携安装器（在线部署）
 
-`make-portable.sh` 把 deploy/ 全部文件内嵌为一个自解压可执行 `dist/cict-installer.run`（~50KB），部署现场只需携带 **cict-installer.run + JAR + 前端 zip** 三个文件：
+`make-portable.sh` 把 deploy/ 全部文件内嵌为一个自解压可执行 `dist/cict-installer.run`。不带 JAR 和前端也能装环境；用 `--profiles` 选择本机组件（写入 `COMPOSE_PROFILES`）。
 
 ```bash
-./make-portable.sh                                   # 联网机器生成
-sudo ./cict-installer.run                            # 目标机：不带参数直接启动 Web 部署向导
-sudo ./cict-installer.run --online --app-jar <jar> --frontend <zip> --tag <版本>   # 或命令行直装
+./make-portable.sh
+sudo ./dist/cict-installer.run                       # 不带参数：只装运维控制台
+sudo ./dist/cict-installer.run --online              # 不带 jar/zip：四个组件的依赖环境
+sudo ./dist/cict-installer.run --online --profiles mariadb,rustfs
+sudo ./dist/cict-installer.run --online --profiles rabbitmq,app
+sudo ./dist/cict-installer.run --online --app-jar <jar> --frontend <zip> --tag <版本>
 ```
 
-参数与 `install.sh` 完全一致。离线部署不适用（GB 级镜像不内嵌），仍使用 `build-bundle.sh` 的完整离线包。
+`--profiles` 取值：`mariadb`、`rustfs`、`rabbitmq`、`app`（Redis + 后端 + Nginx）。不含 `app` 不部署后端。含 `app` 但没给 JAR 时不启动后端和 Nginx。参数与 `install.sh` 完全一致。离线部署不适用（GB 级镜像不内嵌），仍使用 `build-bundle.sh` 的完整离线包。已生成的文件在 `deploy/bundle/dist/cict-installer.run`。
 
 ## 图形界面（可选）
 

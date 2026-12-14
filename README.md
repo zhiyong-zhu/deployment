@@ -27,12 +27,13 @@ install.cmd
 install.cmd -AppJar D:\pkg\cict.jar -Frontend D:\pkg\dist.zip -Tag 2.1.2
 ```
 
-也可先生成单文件便携安装器（部署现场只需 `cict-installer.run` + JAR + 前端 zip 三个文件）：
+单文件便携安装器（不带 JAR/前端也能装环境，`--profiles` 拆开组件）：
 
 ```bash
 cd deploy/bundle && ./make-portable.sh
-sudo ./cict-installer.run            # 目标机：不带参数直接启动 Web 部署向导
-sudo ./cict-installer.run --online --app-jar <jar> --frontend <zip> --tag <唯一版本号>   # 或命令行直装
+sudo ./dist/cict-installer.run --online
+sudo ./dist/cict-installer.run --online --profiles mariadb,rustfs
+sudo ./dist/cict-installer.run --online --app-jar <jar> --frontend <zip> --tag <唯一版本号>
 ```
 
 离线部署（联网机器制包，与目标机同架构同系统版本，已装 Docker、unzip、dpkg-dev）：

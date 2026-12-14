@@ -118,6 +118,13 @@ install -m 0755 "$SCRIPT_DIR/install.sh" "$BUNDLE_DIR/install.sh"
 if [[ -f "$DEPLOY_DIR/gui/deploy-gui.py" ]]; then
   install -m 0755 "$DEPLOY_DIR/gui/deploy-gui.py" "$BUNDLE_DIR/deploy-gui.py"
 fi
+if [[ -f "$DEPLOY_DIR/gui/remote_install.py" ]]; then
+  install -m 0644 "$DEPLOY_DIR/gui/remote_install.py" "$BUNDLE_DIR/remote_install.py"
+fi
+if [[ -d "$DEPLOY_DIR/gui/remote-scripts" ]]; then
+  mkdir -p "$BUNDLE_DIR/remote-scripts"
+  cp -a "$DEPLOY_DIR/gui/remote-scripts/." "$BUNDLE_DIR/remote-scripts/"
+fi
 # 控制台版本标识（离线包根，与 deploy-gui.py 同级；install.sh 装控制台时读取）
 CONSOLE_VERSION="${CICT_CONSOLE_VERSION:-$(git -C "$DEPLOY_DIR" describe --tags --always 2>/dev/null || true)}"
 [[ -n "$CONSOLE_VERSION" ]] || CONSOLE_VERSION="$TAG"
