@@ -62,7 +62,13 @@ class RemotePlanTest(unittest.TestCase):
         self.assertIn("Ubuntu 22.04", page)
         self.assertIn("Ubuntu 24.04", page)
         self.assertIn("Rocky", page)
-        self.assertIn("数据库地址", page)
+        self.assertIn("添加机器", page)
+        self.assertIn("id=\"add-machine\"", page)
+        self.assertNotIn("id=\"rm-db-host\"", page)
+        self.assertNotIn("id=\"rm-mq-host\"", page)
+        self.assertNotIn("id=\"rm-rustfs\"", page)
+        self.assertIn("不用手填", page)
+        self.assertIn("/etc/cict/secrets.env", page)
         self.assertIn("runRemote", page)
         self.assertIn("onclick=\"runManage(\\''+act+'\\',\\''+svc+'\\')\"", page)
         self.assertNotIn("runManage(\\\\''", page)
@@ -258,6 +264,173 @@ class RemotePlanTest(unittest.TestCase):
         proc = subprocess.run(["bash", "-n", str(install)], check=False, capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
+    def test_fleet_one_machine_fills_local_addresses(self):
+        result = remote.plan_fleet({
+            "dry_run": True,
+            "machines": [{
+                "host": "10.0.0.8", "port": "22", "user": "ubuntu", "key_path": "/tmp/cict-test-key",
+                "os": "ubuntu-24.04", "method": "docker",
+                "profiles": ["mariadb", "rustfs", "rabbitmq", "app"],
+            }],
+        }, DEPLOY, SCRIPTS, ENGINE_PATH)
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertFalse(result["cross"])
+        self.assertIn("--db-host mariadb", result["command"])
+        self.assertIn("--mq-host rabbitmq", result["command"])
+        self.assertIn("--rustfs-upstream http://rustfs:9000", result["command"])
+        self.assertIn("--profiles mariadb,rustfs,rabbitmq,app", result["command"])
+        direct = remote.resolve_endpoints(
+            [{"profiles": ["mariadb", "rustfs", "rabbitmq", "app"], "method": "direct-online", "host": "10.0.0.8"}],
+            {0: "10.8.0.8"},
+        )
+        self.assertEqual(direct[1], "")
+        self.assertEqual(direct[0]["endpoints"]["db_host"], "127.0.0.1")
+        self.assertEqual(direct[0]["endpoints"]["rustfs_upstream"], "http://127.0.0.1:9000")
+        self.assertEqual(direct[0]["remote_secrets"], [])
+
+    def test_fleet_reads_ip_and_secrets_without_hand_filled_addresses(self):
+        result = remote.plan_fleet({
+            "machines": [
+                {"host": "10.0.0.2", "user": "ubuntu", "key_path": "/tmp/cict-test-key",
+                 "os": "ubuntu-24.04", "method": "docker", "profiles": ["mariadb"]},
+                {"host": "10.0.0.3", "user": "ubuntu", "key_path": "/tmp/cict-test-key",
+                 "os": "ubuntu-22.04", "method": "direct-online", "profiles": ["rabbitmq"]},
+                {"host": "10.0.0.4", "user": "ubuntu", "key_path": "/tmp/cict-test-key",
+                 "os": "ubuntu-24.04", "method": "direct-offline", "profiles": ["rustfs"],
+                 "package_dir": "/opt/cict-direct-offline"},
+                {"host": "10.0.0.8", "user": "ubuntu", "key_path": "/tmp/cict-test-key",
+                 "os": "ubuntu-24.04", "method": "docker", "profiles": ["app"]},
+            ],
+        }, DEPLOY, SCRIPTS, ENGINE_PATH)
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertTrue(result["cross"])
+        pending = [step for step in result["steps"] if step.get("pending_link")]
+        self.assertEqual(len(pending), 1)
+        self.assertNotIn("--db-host", pending[0]["command"])
+        self.assertIn("--expect-os 22.04", result["command"])
+        resolved, err = remote.resolve_endpoints(
+            result["shape"], {0: "10.1.0.2", 1: "10.1.0.3", 2: "10.1.0.4", 3: "10.8.0.8"})
+        self.assertEqual(err, "")
+        self.assertEqual(resolved["endpoints"]["db_host"], "10.1.0.2")
+        self.assertEqual(resolved["endpoints"]["mq_host"], "10.1.0.3")
+        self.assertEqual(resolved["endpoints"]["rustfs_upstream"], "http://10.1.0.4:9000")
+        self.assertEqual(resolved["remote_secrets"], ["mariadb", "rabbitmq", "rustfs"])
+        self.assertTrue(remote.needs_expose(
+            {"method": "direct-online", "index": 1, "profiles": ["rabbitmq"]},
+            resolved["providers"], resolved["app_index"]))
+        self.assertFalse(remote.needs_expose(
+            {"method": "docker", "index": 0, "profiles": ["mariadb"]},
+            resolved["providers"], resolved["app_index"]))
+
+    def test_fleet_rejects_duplicates_empty_list_and_app_without_components(self):
+        empty = remote.plan_fleet({"machines": []}, DEPLOY, SCRIPTS, ENGINE_PATH)
+        self.assertFalse(empty["ok"])
+        self.assertIn("添加机器", empty["error"])
+        duplicate = remote.plan_fleet({"machines": [
+            {"host": "10.0.0.2", "user": "ubuntu", "key_path": "/tmp/k", "os": "ubuntu-24.04",
+             "method": "docker", "profiles": ["mariadb"]},
+            {"host": "10.0.0.3", "user": "ubuntu", "key_path": "/tmp/k", "os": "ubuntu-24.04",
+             "method": "docker", "profiles": ["mariadb"]},
+        ]}, DEPLOY, SCRIPTS, ENGINE_PATH)
+        self.assertFalse(duplicate["ok"])
+        self.assertIn("只能装在一台", duplicate["error"])
+        alone = remote.plan_fleet({"machines": [
+            {"host": "10.0.0.8", "user": "ubuntu", "key_path": "/tmp/k", "os": "ubuntu-24.04",
+             "method": "docker", "profiles": ["app"]},
+        ]}, DEPLOY, SCRIPTS, ENGINE_PATH)
+        self.assertFalse(alone["ok"])
+        self.assertIn("mariadb", alone["error"])
+        rocky = remote.plan_fleet({"machines": [
+            {"host": "10.0.0.8", "user": "ubuntu", "key_path": "/tmp/k", "os": "rocky",
+             "method": "direct-online", "profiles": ["mariadb"]},
+        ]}, DEPLOY, SCRIPTS, ENGINE_PATH)
+        self.assertFalse(rocky["ok"])
+        self.assertIn("都走 Docker", rocky["error"])
+
+    def test_discover_output_keeps_passwords_out_of_the_log(self):
+        secret = "a" * 24
+        rabbit = "b" * 24
+        access = "c" * 16
+        rust = "d" * 32
+        parsed = remote.parse_discover_output([
+            "CICT_MACHINE_IP=127.0.0.1 10.9.0.2",
+            "CICT_FILE_BEGIN /etc/cict/secrets.env",
+            f"CICT_DATABASE_PASSWORD={secret}",
+            f"RABBITMQ_APP_PASSWORD={rabbit}",
+            "CICT_FILE_END",
+            "CICT_FILE_BEGIN /data/app/cict-docker/.env",
+            f"RUSTFS_ACCESS_KEY={access}",
+            f"RUSTFS_SECRET_KEY={rust}",
+            "MARIADB_PASSWORD=should-not-win",
+            "CICT_FILE_END",
+            "普通日志",
+        ])
+        self.assertEqual(parsed["ip"], "10.9.0.2")
+        self.assertEqual(parsed["secrets"]["db_password"], secret)
+        self.assertEqual(parsed["secrets"]["rabbit_password"], rabbit)
+        self.assertEqual(parsed["secrets"]["rustfs_access"], access)
+        self.assertEqual(parsed["secrets"]["rustfs_secret"], rust)
+        public = "\n".join(parsed["public"])
+        for hidden in (secret, rabbit, access, rust, "should-not-win"):
+            self.assertNotIn(hidden, public)
+        self.assertIn("/etc/cict/secrets.env", parsed["source"])
+        self.assertIn("普通日志", public)
+        self.assertEqual(remote.first_ipv4("127.0.0.1 fe80::1 172.16.0.9"), "172.16.0.9")
+        self.assertEqual(remote.redact(f"密码是 {secret}", [secret]), "密码是 [已隐藏]")
+
+        script = remote.apply_link_script({
+            "method": "docker",
+            "target_dir": "/data/app/cict-docker",
+            "endpoints": {
+                "db_host": "10.9.0.2", "db_port": "3306",
+                "mq_host": "10.9.0.3", "mq_port": "5672",
+                "rustfs_upstream": "http://10.9.0.4:9000",
+            },
+            "secrets": {
+                "db_password": secret, "rabbit_password": rabbit,
+                "rustfs_access": access, "rustfs_secret": rust,
+            },
+            "public_s3": "http://10.9.0.4:9000",
+        })
+        self.assertNotIn(secret, script)
+        self.assertNotIn(rabbit, script)
+        checked = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        python = script.split("python3 - <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+        compile(python, "apply_link.py", "exec")
+        expose = remote.expose_direct_script(["mariadb", "rabbitmq", "rustfs"])
+        checked = subprocess.run(["bash", "-n"], input=expose, text=True, capture_output=True)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        compile(expose.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0], "expose.py", "exec")
+        discover = remote.discover_script("/data/app/cict-docker")
+        checked = subprocess.run(["bash", "-n"], input=discover, text=True, capture_output=True)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertIn("/etc/cict/secrets.env", discover)
+        with self.assertRaises(ValueError):
+            remote.apply_link_script({
+                "method": "direct-online",
+                "secrets": {"db_password": "bad password value!!"},
+            })
+
+    def test_online_direct_writes_secrets_file_and_reuses_it(self):
+        spec = importlib.util.spec_from_file_location(
+            "run_online_direct", SCRIPTS / "run-online-direct.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        root = Path(tempfile.mkdtemp(prefix="cict-secrets-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        path = root / "secrets.env"
+        values, created = module.load_or_create_direct_secrets(path)
+        self.assertTrue(created)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("CICT_DATABASE_PASSWORD=", text)
+        self.assertNotIn(values["db_password"], "日志")
+        again, created_again = module.load_or_create_direct_secrets(path)
+        self.assertFalse(created_again)
+        self.assertEqual(again["db_password"], values["db_password"])
+        self.assertNotEqual(again["rabbit_password"], again["rabbit_admin_password"])
+
 
 class RemoteSshTest(unittest.TestCase):
     def test_gui_ssh_executes_selected_command_without_installing(self):
@@ -352,8 +525,73 @@ class RemoteSshTest(unittest.TestCase):
         self.assertIn("--online", text)
         self.assertIn("--profiles mariadb", text)
         self.assertNotIn("rabbitmq", text.split("--profiles mariadb", 1)[-1])
+
+        seen = len(lines)
+        fleet = json.dumps({
+            "dry_run": True,
+            "machines": [{
+                "host": "127.0.0.1", "port": str(port), "user": os.environ.get("USER", "ubuntu"),
+                "key_path": str(work / "user"), "os": "ubuntu-24.04", "method": "docker",
+                "profiles": ["mariadb", "rustfs", "rabbitmq", "app"],
+                "target_dir": "/data/app/cict-docker",
+            }],
+        }).encode()
+        request = urllib.request.Request(
+            base + "/api/remote-install", data=fleet,
+            headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(request, timeout=5) as resp:
+            body = json.loads(resp.read().decode())
+        self.assertTrue(body["ok"], body)
+        self.assertIn("--db-host mariadb", body["command"])
+        self.assertNotIn("rm-db-host", body["command"])
+        fleet_text = ""
+        deadline = time.time() + 40
+        while time.time() < deadline:
+            with urllib.request.urlopen(base + f"/api/status?since={seen}", timeout=5) as resp:
+                status = json.loads(resp.read().decode())
+            fleet_text = "\n".join(status["lines"])
+            if "按机器部署 退出码:" in fleet_text and not status["running"]:
+                break
+            time.sleep(0.1)
+        self.assertIn("按机器部署 退出码: 0", fleet_text, fleet_text)
+        self.assertIn("--profiles mariadb,rustfs,rabbitmq,app", fleet_text)
+        self.assertIn("--db-host mariadb", fleet_text)
         self.addCleanup(lambda: os.kill(int((work / "sshd.pid").read_text()), 15)
                         if (work / "sshd.pid").is_file() else None)
+
+
+class PageBrowserTest(unittest.TestCase):
+    def test_headless_chrome_shows_add_machine_without_syntax_error(self):
+        chrome = shutil.which("google-chrome") or shutil.which("google-chrome-stable")
+        if chrome is None:
+            self.skipTest("没有 google-chrome")
+        httpd = gui.ThreadingHTTPServer(("127.0.0.1", 0), gui.Handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(httpd.shutdown)
+        self.addCleanup(httpd.server_close)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}/"
+        # 页面会轮询任务状态，Chrome 写出 DOM 后仍不退出。把输出落到文件，到点结束进程。
+        dom_path = Path(tempfile.mkdtemp(prefix="cict-dom-")) / "dom.html"
+        err_path = dom_path.with_suffix(".err")
+        self.addCleanup(shutil.rmtree, dom_path.parent, True)
+        with dom_path.open("w", encoding="utf-8") as out, err_path.open("w", encoding="utf-8") as err:
+            proc = subprocess.Popen(
+                [chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+                 "--timeout=8000", "--dump-dom", base],
+                stdout=out, stderr=err,
+            )
+            try:
+                proc.wait(timeout=12)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        dom = dom_path.read_text(encoding="utf-8", errors="replace")
+        err_text = err_path.read_text(encoding="utf-8", errors="replace")
+        self.assertIn("添加机器", dom)
+        self.assertIn("data-ops-ready", dom)
+        self.assertNotIn("SyntaxError", dom + err_text)
+        self.assertNotIn("Unexpected token", dom + err_text)
 
 
 if __name__ == "__main__":

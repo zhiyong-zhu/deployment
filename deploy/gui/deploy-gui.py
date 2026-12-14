@@ -2041,6 +2041,9 @@ HTML = r"""<!DOCTYPE html>
    min-height:180px;padding:8px;border:1px solid #d1d5db;border-radius:6px}
  textarea.mod{border-color:#f59e0b;background:#fffbeb}
  .hint{font-size:12px;color:#6b7280;margin-top:10px;line-height:1.7}
+ .machine{border:1px solid #e5e7eb;border-radius:8px;padding:14px;margin:12px 0;background:#fafafa}
+ .machine h3{font-size:14px;margin:0 0 10px}
+ #rm-hint{white-space:pre-wrap}
  .warnbox{background:#fffbeb;border:1px solid #fcd34d;color:#92400e;font-size:12px;padding:8px 12px;border-radius:6px;margin-top:10px;display:none}
  .warnbox.show{display:block}
  #drawer{position:fixed;left:0;right:0;bottom:0;background:#111827;color:#e5e7eb;z-index:40}
@@ -2192,59 +2195,15 @@ HTML = r"""<!DOCTYPE html>
 </section>
 
 <section id="tab-remote" style="display:none">
- <div class="card"><h2>在下游机器上安装勾选的组件</h2>
-  <div class="hint">这台运维机用 SSH 私钥连到下游，只装勾选的组件。app 含 Redis、后端和 Nginx，不拆开。
-   数据库、MQ、RustFS 的地址填在装 app 的那一台。私钥只填本机路径，不会写入仓库。</div>
-  <div class="grid">
-   <div class="field"><label>主机</label><input id="rm-host" type="text" placeholder="10.0.0.8" autocomplete="off"></div>
-   <div class="field"><label>端口</label><input id="rm-port" type="text" value="22" autocomplete="off"></div>
-   <div class="field"><label>用户</label><input id="rm-user" type="text" placeholder="ubuntu" autocomplete="off"></div>
-   <div class="field"><label>私钥路径（本机文件）</label><input id="rm-key" type="text" placeholder="/root/.ssh/id_ed25519" autocomplete="off"></div>
-   <div class="field"><label>系统</label>
-    <select id="rm-os">
-     <option value="ubuntu-22.04">Ubuntu 22.04</option>
-     <option value="ubuntu-24.04" selected>Ubuntu 24.04</option>
-     <option value="rocky">Rocky</option>
-    </select></div>
-   <div class="field"><label>安装方式</label>
-    <select id="rm-method" onchange="toggleRemote()">
-     <option value="direct-offline">离线直装</option>
-     <option value="direct-online">在线直装</option>
-     <option value="docker" selected>Docker</option>
-    </select></div>
-   <div class="field" id="rm-docker-mode-field"><label>Docker 来源</label>
-    <select id="rm-docker-mode" onchange="toggleRemote()">
-     <option value="online" selected>在线拉取镜像</option>
-     <option value="offline">使用已解压的 Docker 离线包</option>
-    </select></div>
-  </div>
-  <div style="margin:12px 0">
-   <label style="margin-right:14px"><input type="checkbox" id="rm-mariadb" checked> MariaDB</label>
-   <label style="margin-right:14px"><input type="checkbox" id="rm-rustfs"> RustFS</label>
-   <label style="margin-right:14px"><input type="checkbox" id="rm-rabbitmq"> RabbitMQ</label>
-   <label><input type="checkbox" id="rm-app" onchange="toggleRemote()"> app（Redis + 后端 + Nginx）</label>
-  </div>
-  <div class="grid" id="rm-offline" style="display:none">
-   <div class="field"><label>下游上的离线包解压目录</label><input id="rm-package" type="text" placeholder="/opt/cict-direct-offline" autocomplete="off"></div>
-  </div>
-  <div class="grid" id="rm-docker">
-   <div class="field"><label>下游部署目录</label><input id="rm-target" type="text" value="/data/app/cict-docker" autocomplete="off"></div>
-  </div>
-  <div class="grid" id="rm-app-fields" style="display:none">
-   <div class="field"><label>数据库地址</label><input id="rm-db-host" type="text" placeholder="10.0.0.2 或 mariadb" autocomplete="off"></div>
-   <div class="field"><label>数据库端口</label><input id="rm-db-port" type="text" value="3306" autocomplete="off"></div>
-   <div class="field"><label>MQ 地址</label><input id="rm-mq-host" type="text" placeholder="10.0.0.3 或 rabbitmq" autocomplete="off"></div>
-   <div class="field"><label>MQ 端口</label><input id="rm-mq-port" type="text" value="5672" autocomplete="off"></div>
-   <div class="field"><label>RustFS 地址</label><input id="rm-rustfs" type="text" placeholder="http://10.0.0.4:9000" autocomplete="off"></div>
-   <div class="field"><label>下游上的 JAR（可选）</label><input id="rm-jar" type="text" placeholder="/opt/cict.jar" autocomplete="off"></div>
-   <div class="field"><label>下游上的前端（可选）</label><input id="rm-frontend" type="text" placeholder="/opt/dist.zip" autocomplete="off"></div>
-   <div class="field"><label>版本号（Docker 且提供 JAR 时必填）</label><input id="rm-tag" type="text" placeholder="2.1.2" autocomplete="off"></div>
-  </div>
+ <div class="card"><h2>按机器安装组件</h2>
+  <div class="hint">点「添加机器」，每台填写主机、SSH 用户、私钥、系统、安装方式和要装的组件。组件仍是 MariaDB、RustFS、RabbitMQ、app。app 含 Redis、后端和 Nginx，不拆开。一台把四个都勾上就是全套；要拆开就再添加机器，每台只勾自己那几项。部署时 SSH 到每台执行 <code>hostname -I</code>，取第一个非回环 IPv4，当作数据库、队列和 RustFS 的地址，不用手填。密码由安装写进 <code>/etc/cict/secrets.env</code>（直装）或部署目录 <code>.env</code>（Docker），再自动读回来写到装 app 的那台。同一台 Docker 里，应用用 mariadb、rabbitmq、rustfs 这几个服务名。私钥只填本机路径，不会写入仓库。</div>
+  <div id="rm-machines"></div>
+  <button class="btn" id="add-machine" type="button" onclick="addMachine()">添加机器</button>
   <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px">
    <button class="btn" onclick="runRemote(true)">查看将执行的命令</button>
    <button class="btn orange" onclick="runRemote(false)">在下游执行安装</button>
   </div>
-  <div class="hint" id="rm-hint">Ubuntu 22.04 和 24.04 都可以在线直装。Rocky 没有直装包，在线和离线都走 Docker。离线直装仍用已发布的包，安装脚本按系统分开。</div>
+  <div class="hint" id="rm-hint">Ubuntu 22.04 和 24.04 都可以在线直装、离线直装或 Docker。22.04 在线按 jammy 软件源安装。Rocky 没有直装包，在线和离线都走 Docker。</div>
  </div>
  <div class="card"><h2>在本机打直装离线包</h2>
   <div class="hint">在这台运维机上打包，不必换成目标系统。可选 Ubuntu 22.04 或 24.04。Rocky 不在这里打。打包使用临时 apt 目录，不改本机软件源。产物在 <code>installer/offline/dist/</code>。</div>
@@ -2263,7 +2222,8 @@ HTML = r"""<!DOCTYPE html>
   <div class="hint" id="pk-hint">22.04 打出来的包使用 install-offline-2204.sh；24.04 使用修好的 install-offline-2404.sh。</div>
  </div>
  <div class="card"><h2>管理已装上的服务</h2>
-  <div class="hint">用上面的主机、端口、用户和私钥，SSH 到下游，只显示这台机器实际装了的组件。重启、备份、导出、更新都走 SSH。本机「数据」页的导出导入不动。备份写在下游 <code>/var/backups/cict/</code>；导出会再把文件取回这台运维机。</div>
+  <div class="hint">从上面添加的机器里选一台。SSH 过去，只显示这台机器实际装了的组件。重启、备份、导出、更新都走 SSH。本机「数据」页的导出导入不动。备份写在下游 <code>/var/backups/cict/</code>；导出会再把文件取回这台运维机。</div>
+  <div class="field" style="max-width:420px"><label>要管理的机器</label><select id="rm-manage-pick"></select></div>
   <button class="btn" onclick="probeRemote()">读取已装组件</button>
   <div id="rm-manage" style="margin-top:12px"></div>
  </div>
@@ -2600,35 +2560,125 @@ async function loadLogs(){
 function toggleFollow(){
  if($('log-follow').checked){loadLogs();followTimer=setInterval(loadLogs,2000)}
  else if(followTimer){clearInterval(followTimer);followTimer=null}}
-function toggleRemote(){
- const method=$('rm-method').value;
- const dockerOff=method==='docker' && $('rm-docker-mode').value==='offline';
- $('rm-offline').style.display=(method==='direct-offline'||dockerOff)?'':'none';
- const label=$('rm-offline').querySelector('label');
+let MACHINES=[{host:'',port:'22',user:'',key:'',os:'ubuntu-24.04',method:'docker',docker_mode:'online',
+ profiles:{mariadb:true,rustfs:true,rabbitmq:true,app:true},
+ package_dir:'',target_dir:'/data/app/cict-docker',jar:'',frontend:'',tag:''}];
+function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+function opt(value,label,current){return '<option value="'+value+'"'+(value===current?' selected':'')+'>'+label+'</option>'}
+function machineHtml(m){
+ const profiles=m.profiles||{};
+ const box=(name,label)=>'<label style="margin-right:14px"><input type="checkbox" data-profile="'+name+'"'+(profiles[name]?' checked':'')+'> '+label+'</label>';
+ return '<div class="grid">'
+  +'<div class="field"><label>主机</label><input data-f="host" type="text" value="'+esc(m.host)+'" placeholder="10.0.0.8" autocomplete="off"></div>'
+  +'<div class="field"><label>端口</label><input data-f="port" type="text" value="'+esc(m.port||'22')+'" autocomplete="off"></div>'
+  +'<div class="field"><label>SSH 用户</label><input data-f="user" type="text" value="'+esc(m.user)+'" placeholder="ubuntu" autocomplete="off"></div>'
+  +'<div class="field"><label>私钥路径（本机文件）</label><input data-f="key" type="text" value="'+esc(m.key)+'" placeholder="/root/.ssh/id_ed25519" autocomplete="off"></div>'
+  +'<div class="field"><label>系统</label><select data-f="os">'
+  +opt('ubuntu-22.04','Ubuntu 22.04',m.os)+opt('ubuntu-24.04','Ubuntu 24.04',m.os)+opt('rocky','Rocky',m.os)
+  +'</select></div>'
+  +'<div class="field"><label>安装方式</label><select data-f="method">'
+  +opt('direct-offline','离线直装',m.method)+opt('direct-online','在线直装',m.method)+opt('docker','Docker',m.method)
+  +'</select></div>'
+  +'<div class="field rm-docker-mode"><label>Docker 来源</label><select data-f="docker_mode">'
+  +opt('online','在线拉取镜像',m.docker_mode||'online')+opt('offline','使用已解压的 Docker 离线包',m.docker_mode||'online')
+  +'</select></div></div>'
+  +'<div style="margin:12px 0">'+box('mariadb','MariaDB')+box('rustfs','RustFS')+box('rabbitmq','RabbitMQ')
+  +box('app','app（Redis + 后端 + Nginx）')+'</div>'
+  +'<div class="grid rm-offline"><div class="field"><label class="rm-offline-label">下游上的离线包解压目录</label>'
+  +'<input data-f="package_dir" type="text" value="'+esc(m.package_dir)+'" placeholder="/opt/cict-direct-offline" autocomplete="off"></div></div>'
+  +'<div class="grid rm-docker"><div class="field"><label>下游部署目录</label>'
+  +'<input data-f="target_dir" type="text" value="'+esc(m.target_dir||'/data/app/cict-docker')+'" autocomplete="off"></div></div>'
+  +'<div class="grid rm-app-fields">'
+  +'<div class="field"><label>下游上的 JAR（可选）</label><input data-f="jar" type="text" value="'+esc(m.jar)+'" placeholder="/opt/cict.jar" autocomplete="off"></div>'
+  +'<div class="field"><label>下游上的前端（可选）</label><input data-f="frontend" type="text" value="'+esc(m.frontend)+'" placeholder="/opt/dist.zip" autocomplete="off"></div>'
+  +'<div class="field"><label>版本号（Docker 且提供 JAR 时必填）</label><input data-f="tag" type="text" value="'+esc(m.tag)+'" placeholder="2.1.2" autocomplete="off"></div>'
+  +'</div>';
+}
+function readMachines(){
+ const cards=[...document.querySelectorAll('#rm-machines .machine')];
+ if(!cards.length) return MACHINES.slice();
+ return cards.map(card=>{
+  const v=name=>{const el=card.querySelector('[data-f="'+name+'"]');return el?el.value:'';};
+  const on=name=>{const el=card.querySelector('[data-profile="'+name+'"]');return !!(el&&el.checked);};
+  return {host:v('host').trim(),port:v('port').trim()||'22',user:v('user').trim(),key:v('key').trim(),
+   os:v('os'),method:v('method'),docker_mode:v('docker_mode')||'online',
+   profiles:{mariadb:on('mariadb'),rustfs:on('rustfs'),rabbitmq:on('rabbitmq'),app:on('app')},
+   package_dir:v('package_dir').trim(),target_dir:v('target_dir').trim()||'/data/app/cict-docker',
+   jar:v('jar').trim(),frontend:v('frontend').trim(),tag:v('tag').trim()};
+ });
+}
+function toggleMachine(card){
+ const method=card.querySelector('[data-f="method"]').value;
+ const dockerMode=card.querySelector('[data-f="docker_mode"]').value;
+ const dockerOff=method==='docker'&&dockerMode==='offline';
+ card.querySelector('.rm-offline').style.display=(method==='direct-offline'||dockerOff)?'':'none';
+ const label=card.querySelector('.rm-offline-label');
  if(label) label.textContent=dockerOff?'下游上的 Docker 离线包解压目录':'下游上的离线包解压目录';
- $('rm-docker').style.display=method==='docker'?'':'none';
- $('rm-docker-mode-field').style.display=method==='docker'?'':'none';
- $('rm-app-fields').style.display=$('rm-app').checked?'':'none';
- if($('rm-os').value==='rocky') $('rm-hint').textContent='Rocky 没有直装包，在线和离线都请选 Docker。不要用直装。';
- else $('rm-hint').textContent='Ubuntu 22.04 与 24.04 都可以在线直装、离线直装或 Docker。22.04 在线会按 jammy 软件源安装。';
+ card.querySelector('.rm-docker').style.display=method==='docker'?'':'none';
+ card.querySelector('.rm-docker-mode').style.display=method==='docker'?'':'none';
+ const app=card.querySelector('[data-profile="app"]');
+ card.querySelector('.rm-app-fields').style.display=app&&app.checked?'':'none';
+}
+function renderMachines(){
+ const box=$('rm-machines');
+ if(!box) return;
+ const pick=$('rm-manage-pick');
+ const prev=pick?pick.value:'0';
+ box.innerHTML='';
+ MACHINES.forEach((m,i)=>{
+  const card=document.createElement('div');
+  card.className='machine';
+  card.innerHTML='<h3>机器 '+(i+1)+'</h3>'+machineHtml(m)
+   +(MACHINES.length>1?'<button type="button" class="mini" data-remove>移出这台</button>':'');
+  box.appendChild(card);
+  card.querySelectorAll('select,input').forEach(el=>el.addEventListener('change',()=>toggleMachine(card)));
+  const rm=card.querySelector('[data-remove]');
+  if(rm) rm.onclick=()=>removeMachine(i);
+  toggleMachine(card);
+ });
+ if(pick){
+  pick.innerHTML=MACHINES.map((m,i)=>'<option value="'+i+'">机器 '+(i+1)+(m.host?' '+esc(m.host):'')+'</option>').join('');
+  if(prev && [...pick.options].some(o=>o.value===prev)) pick.value=prev;
+ }
+}
+function addMachine(){
+ MACHINES=readMachines();
+ const prev=MACHINES[MACHINES.length-1]||{};
+ MACHINES.push({host:'',port:'22',user:prev.user||'',key:prev.key||'',os:prev.os||'ubuntu-24.04',
+  method:prev.method||'docker',docker_mode:prev.docker_mode||'online',
+  profiles:{mariadb:false,rustfs:false,rabbitmq:false,app:false},
+  package_dir:'',target_dir:prev.target_dir||'/data/app/cict-docker',jar:'',frontend:'',tag:''});
+ renderMachines();
+}
+function removeMachine(index){
+ MACHINES=readMachines();
+ if(MACHINES.length<2) return;
+ MACHINES.splice(index,1);
+ renderMachines();
 }
 async function runRemote(dry){
- const profiles=['mariadb','rustfs','rabbitmq','app'].filter(name=>$('rm-'+name).checked);
- const body={host:$('rm-host').value.trim(),port:$('rm-port').value.trim(),user:$('rm-user').value.trim(),
-  key_path:$('rm-key').value.trim(),os:$('rm-os').value,method:$('rm-method').value,profiles:profiles,
-  docker_mode:$('rm-docker-mode').value,package_dir:$('rm-package').value.trim(),target_dir:$('rm-target').value.trim(),
-  db_host:$('rm-db-host').value.trim(),db_port:$('rm-db-port').value.trim(),
-  mq_host:$('rm-mq-host').value.trim(),mq_port:$('rm-mq-port').value.trim(),
-  rustfs_upstream:$('rm-rustfs').value.trim(),app_jar:$('rm-jar').value.trim(),
-  frontend:$('rm-frontend').value.trim(),tag:$('rm-tag').value.trim(),dry_run:dry};
- const r=await(await api('/api/remote-install',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
+ MACHINES=readMachines();
+ const machines=MACHINES.map(m=>({
+  host:m.host,port:m.port,user:m.user,key_path:m.key,os:m.os,method:m.method,
+  docker_mode:m.docker_mode,profiles:['mariadb','rustfs','rabbitmq','app'].filter(name=>m.profiles[name]),
+  package_dir:m.package_dir,target_dir:m.target_dir,app_jar:m.jar,frontend:m.frontend,tag:m.tag
+ }));
+ const r=await(await api('/api/remote-install',{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({machines:machines,dry_run:dry})})).json();
  if(!r.ok)return toast(r.error||'未能开始',false);
- toast(dry?'已连接下游，命令见任务输出':'已在下游开始安装');
- if(r.command)$('rm-hint').textContent=r.summary+'：'+r.command;
+ toast(dry?'已生成部署计划，命令见下方和任务输出':'已按机器清单开始安装');
+ if(r.command) $('rm-hint').textContent=r.command;
  logFrom=0;$('joblog').textContent='';openDrawer();startPoll();
 }
-function sshFields(){return {host:$('rm-host').value.trim(),port:$('rm-port').value.trim(),
- user:$('rm-user').value.trim(),key_path:$('rm-key').value.trim(),target_dir:$('rm-target').value.trim()}}
+function sshFields(){
+ MACHINES=readMachines();
+ const pick=$('rm-manage-pick');
+ let idx=pick?Number(pick.value):0;
+ if(!Number.isInteger(idx)||idx<0||idx>=MACHINES.length) idx=0;
+ const m=MACHINES[idx]||{};
+ return {host:m.host||'',port:m.port||'22',user:m.user||'',key_path:m.key||'',
+  target_dir:m.target_dir||'/data/app/cict-docker'};
+}
 async function runPack(planOnly){
  const body={os:$('pk-os').value,tag:$('pk-tag').value.trim(),plan_only:planOnly};
  const r=await(await api('/api/remote-pack',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
@@ -2666,7 +2716,8 @@ function renderManage(state){
  });
  box.innerHTML=html;
 }
-toggleRemote();
+renderMachines();
+document.documentElement.dataset.opsReady='1';
 load();
 </script></body></html>"""
 
@@ -3170,7 +3221,187 @@ def remote_layout():
     return SRC, SCRIPT_DIR / "remote-scripts", SCRIPT_DIR / "installer_engine.py"
 
 
+def start_fleet(payload):
+    """按页面上的机器清单安装。先装依赖，识别 IP、读回密码，再配到装 app 的那台。"""
+    if DATA_LOCK.locked():
+        return {"ok": False, "error": "数据导出或导入正在进行，请等它结束"}
+    if JOB.running:
+        return {"ok": False, "error": "已有任务在运行"}
+    deploy_dir, scripts_dir, engine = remote_layout()
+    planned = remote_install.plan_fleet(payload or {}, deploy_dir, scripts_dir, engine)
+    if not planned["ok"]:
+        return planned
+    for step in planned["steps"]:
+        if not Path(step["key_path"]).expanduser().is_file():
+            return {"ok": False, "error": "找不到私钥文件。填写这台运维机上的路径，不要把密钥写进仓库"}
+    ssh_bin = os.environ.get("CICT_SSH_BIN", "ssh")
+
+    def fn(append):
+        ips = {}
+        found = {}
+        sources = {}
+        hidden = []
+
+        def say(line):
+            append(remote_install.redact(line, hidden))
+
+        def run_ssh(machine, script, dry_run):
+            argv = remote_install.ssh_argv(
+                machine["host"], machine.get("port") or "22", machine["user"],
+                Path(machine["key_path"]).expanduser(), dry_run=dry_run, ssh_bin=ssh_bin,
+            )
+            return remote_install.stream_ssh(argv, script, say)
+
+        def run_step(step):
+            say(f"{step['title']}：{step['summary']}")
+            say(step["command"])
+            return run_ssh(step, step["script"], step["dry_run"])
+
+        def discover(index):
+            machine = planned["machines"][index]
+            target = machine.get("target_dir") or "/data/app/cict-docker"
+            lines = []
+
+            def collect(line):
+                lines.append(line)
+
+            code = remote_install.stream_ssh(
+                remote_install.ssh_argv(
+                    machine["host"], machine.get("port") or "22", machine["user"],
+                    Path(machine["key_path"]).expanduser(), dry_run=False, ssh_bin=ssh_bin,
+                ),
+                remote_install.discover_script(target),
+                collect,
+            )
+            parsed = remote_install.parse_discover_output(lines)
+            for line in parsed["public"]:
+                say(line)
+            if code != 0:
+                return code
+            if parsed["ip"]:
+                ips[index] = parsed["ip"]
+            if parsed["secrets"]:
+                found[index] = parsed["secrets"]
+                hidden.extend(parsed["secrets"].values())
+            if parsed["source"]:
+                sources[index] = parsed["source"]
+            return 0
+
+        for step in planned["steps"]:
+            if step.get("pending_link") and not planned["dry_run"]:
+                continue
+            code = run_step(step)
+            if code != 0:
+                return code
+            if planned["dry_run"]:
+                continue
+            code = discover(step["index"])
+            if code != 0:
+                return code
+            if remote_install.needs_expose(step, planned["providers"], planned["app_index"]):
+                say(f"{step['title']}：组件要给另一台机器用，按本机 IP 放开监听")
+                code = run_ssh(step, remote_install.expose_direct_script(step["profiles"]), False)
+                if code != 0:
+                    return code
+
+        if planned["dry_run"]:
+            say("正式部署时会识别每台机器的 IP，并从 /etc/cict/secrets.env 或部署目录 .env 读取密码，写到装 app 的机器。日志不写密码。")
+            return 0
+        if planned["app_index"] is None:
+            say("清单里没有 app，不需要回写地址和密码。")
+            return 0
+
+        resolved, err = remote_install.resolve_endpoints(planned["shape"], ips)
+        if err:
+            say(err)
+            return 1
+        endpoints = resolved["endpoints"]
+        say(
+            f"数据库 {endpoints['db_host']}:{endpoints['db_port']}，"
+            f"队列 {endpoints['mq_host']}:{endpoints['mq_port']}，RustFS {endpoints['rustfs_upstream']}"
+        )
+        app_index = planned["app_index"]
+        if planned["cross"]:
+            payload = dict(planned["machines"][app_index])
+            payload.update({
+                "db_host": endpoints["db_host"],
+                "db_port": endpoints["db_port"],
+                "mq_host": endpoints["mq_host"],
+                "mq_port": endpoints["mq_port"],
+                "rustfs_upstream": endpoints["rustfs_upstream"],
+                "dry_run": False,
+            })
+            payload.pop("link_later", None)
+            app_plan = remote_install.plan(payload, deploy_dir, scripts_dir, engine)
+            if not app_plan["ok"]:
+                say(app_plan["error"])
+                return 1
+            app_plan["index"] = app_index
+            app_plan["title"] = f"第 {app_index + 1} 台 {app_plan['host']}"
+            app_plan["dry_run"] = False
+            code = run_step(app_plan)
+            if code != 0:
+                return code
+            if any(name in app_plan["profiles"] for name in ("mariadb", "rustfs", "rabbitmq")):
+                code = discover(app_index)
+                if code != 0:
+                    return code
+
+        secrets = {}
+        labels = {
+            "db_password": "数据库",
+            "rabbit_password": "队列",
+            "rustfs_access": "RustFS",
+            "rustfs_secret": "RustFS",
+        }
+        for component, keys in (
+            ("mariadb", ("db_password",)),
+            ("rabbitmq", ("rabbit_password",)),
+            ("rustfs", ("rustfs_access", "rustfs_secret")),
+        ):
+            if component not in resolved["remote_secrets"]:
+                continue
+            src = resolved["providers"][component]
+            got = found.get(src) or {}
+            for key in keys:
+                if not got.get(key):
+                    say(f"没有从第 {src + 1} 台读到{labels[key]}密码。已查看 /etc/cict/secrets.env 和部署目录 .env。")
+                    return 1
+                secrets[key] = got[key]
+            say(f"已从第 {src + 1} 台读取{labels[keys[0]]}密码，来源 {sources.get(src, '密码文件')}，内容不写入日志。")
+
+        app_machine = planned["machines"][app_index]
+        method = app_machine["method"]
+        public_s3 = (endpoints.get("public_s3") or "") if method == "docker" else ""
+        if not secrets and not public_s3:
+            say("组件和 app 在同一台，密码已在本机生成，无需抄写。")
+            return 0
+        try:
+            script = remote_install.apply_link_script({
+                "method": method,
+                "target_dir": app_machine.get("target_dir") or "/data/app/cict-docker",
+                "endpoints": endpoints,
+                "secrets": secrets,
+                "public_s3": public_s3,
+            })
+        except ValueError as exc:
+            say(str(exc))
+            return 1
+        say("正在把地址和密码写到装 app 的机器并重新加载。密码不写入日志。")
+        code = run_ssh(app_machine, script, False)
+        if code != 0:
+            return code
+        say("部署完成。")
+        return 0
+
+    if not JOB.start_fn("按机器部署", fn):
+        return {"ok": False, "error": "已有任务在运行"}
+    return {"ok": True, "summary": planned["summary"], "command": planned["command"]}
+
+
 def start_remote(payload):
+    if isinstance((payload or {}).get("machines"), list):
+        return start_fleet(payload)
     if DATA_LOCK.locked():
         return {"ok": False, "error": "数据导出或导入正在进行，请等它结束"}
     if JOB.running:
