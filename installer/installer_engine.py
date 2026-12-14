@@ -235,13 +235,75 @@ def extract_tar(archive: Path, target: Path) -> None:
         bundle.extractall(target, filter="data")
 
 
+DIRECT_PROFILE_NAMES = ("mariadb", "rustfs", "rabbitmq", "app")
+
+
+def parse_direct_profiles(raw: str) -> set[str] | None:
+    """空字符串表示四个全开（与原来的整机直装一致）。"""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    parts = [part.strip() for part in text.split(",") if part.strip()]
+    allowed = set(DIRECT_PROFILE_NAMES)
+    if not parts or len(parts) != len(set(parts)) or any(part not in allowed for part in parts):
+        raise InstallError("组件只能是 mariadb、rustfs、rabbitmq、app")
+    return set(parts)
+
+
+def tasks_for_profiles(profiles: str, deploy_app: bool) -> list[str]:
+    """按勾选组件挑现有任务。app 含 Redis、JDK、Nginx，不拆开。"""
+    selected = parse_direct_profiles(profiles)
+    if selected is None:
+        selected = set(DIRECT_PROFILE_NAMES)
+    tasks = ["preflight"]
+    if selected & {"mariadb", "rabbitmq"}:
+        tasks.append("repositories")
+    tasks.append("packages")
+    if "mariadb" in selected:
+        tasks.append("mariadb")
+    if "app" in selected:
+        tasks.extend(["redis", "jdk", "nginx"])
+    if "rabbitmq" in selected:
+        tasks.append("rabbitmq")
+    if "rustfs" in selected:
+        tasks.append("rustfs")
+    if "app" in selected and deploy_app:
+        tasks.extend(["backend", "acceptance"])
+    return tasks
+
+
+def _packages_for_profiles(selected: set[str] | None) -> list[str]:
+    if selected is None:
+        return [
+            "wget", "curl", "unzip", "tar", "build-essential", "net-tools", "ca-certificates", "gnupg", "rsync",
+            "tcl", "libsystemd-dev", "pkg-config", "libpcre3", "libpcre3-dev", "zlib1g", "zlib1g-dev", "libssl-dev",
+            "apparmor-utils", "mariadb-server", "mariadb-client", "openjdk-17-jdk",
+            "erlang-base", "erlang-asn1", "erlang-crypto", "erlang-eldap", "erlang-ftp", "erlang-inets", "erlang-mnesia",
+            "erlang-os-mon", "erlang-parsetools", "erlang-public-key", "erlang-runtime-tools", "erlang-snmp", "erlang-ssl",
+            "erlang-syntax-tools", "erlang-tftp", "erlang-tools", "erlang-xmerl", "rabbitmq-server",
+        ]
+    packages = ["ca-certificates", "openssl", "curl", "unzip"]
+    if "mariadb" in selected:
+        packages += ["apparmor-utils", "mariadb-server", "mariadb-client"]
+    if "rabbitmq" in selected:
+        packages += [
+            "erlang-base", "erlang-asn1", "erlang-crypto", "erlang-eldap", "erlang-ftp", "erlang-inets", "erlang-mnesia",
+            "erlang-os-mon", "erlang-parsetools", "erlang-public-key", "erlang-runtime-tools", "erlang-snmp", "erlang-ssl",
+            "erlang-syntax-tools", "erlang-tftp", "erlang-tools", "erlang-xmerl", "rabbitmq-server",
+        ]
+    if "app" in selected:
+        packages += [
+            "build-essential", "pkg-config", "tcl", "libsystemd-dev",
+            "libpcre3", "libpcre3-dev", "zlib1g", "zlib1g-dev", "libssl-dev", "openjdk-17-jdk",
+        ]
+    return packages
+
+
 def task_preflight(context: InstallContext, task_id: str) -> None:
     context.progress(task_id, 10, "检查操作系统")
     if platform.system() != "Linux" or not Path("/etc/os-release").exists():
-        raise InstallError("真实安装仅支持 Ubuntu 24.04 Linux")
-    release = parse_os_release()
-    if release.get("ID") != "ubuntu" or release.get("VERSION_ID") != "24.04":
-        raise InstallError(f"需要 Ubuntu 24.04，当前为 {release.get('PRETTY_NAME', 'unknown')}")
+        raise InstallError("真实安装仅支持 Ubuntu 22.04 或 24.04")
+    release, _codename = require_ubuntu()
     if os.geteuid() != 0:
         raise InstallError("真实安装器必须使用 sudo/root 启动")
     architecture = run_simple(["dpkg", "--print-architecture"])
@@ -275,19 +337,32 @@ def task_preflight(context: InstallContext, task_id: str) -> None:
 
 
 def task_repositories(context: InstallContext, task_id: str) -> None:
+    selected = parse_direct_profiles(str(context.config.get("profiles") or ""))
+    want_db = selected is None or "mariadb" in selected
+    want_mq = selected is None or "rabbitmq" in selected
+    if not want_db and not want_mq:
+        context.progress(task_id, 100, "本机组件不需要额外软件源")
+        return
     context.progress(task_id, 5, "准备软件源密钥目录")
     Path("/etc/apt/keyrings").mkdir(parents=True, exist_ok=True)
-    mariadb_key = CACHE_DIR / "mariadb_release_signing_key.asc"
-    download(context, task_id, "https://mariadb.org/mariadb_release_signing_key.asc", mariadb_key)
-    run_command(
-        context,
-        task_id,
-        ["gpg", "--batch", "--yes", "--dearmor", "--output", "/etc/apt/keyrings/mariadb-keyring.gpg", str(mariadb_key)],
-    )
-    write_file(
-        Path("/etc/apt/sources.list.d/mariadb.list"),
-        "deb [arch=amd64 signed-by=/etc/apt/keyrings/mariadb-keyring.gpg] https://deb.mariadb.org/11.4/ubuntu noble main\n",
-    )
+    if not want_db:
+        context.progress(task_id, 45, "跳过 MariaDB 软件源")
+    else:
+        mariadb_key = CACHE_DIR / "mariadb_release_signing_key.asc"
+        download(context, task_id, "https://mariadb.org/mariadb_release_signing_key.asc", mariadb_key)
+        run_command(
+            context,
+            task_id,
+            ["gpg", "--batch", "--yes", "--dearmor", "--output", "/etc/apt/keyrings/mariadb-keyring.gpg", str(mariadb_key)],
+        )
+        _release, codename = require_ubuntu()
+        write_file(
+            Path("/etc/apt/sources.list.d/mariadb.list"),
+            mariadb_repo_line(codename),
+        )
+    if not want_mq:
+        context.progress(task_id, 100, "软件源配置完成")
+        return
     context.progress(task_id, 45, "配置 RabbitMQ 软件源")
     rabbit_key = CACHE_DIR / "rabbitmq-team.asc"
     download(
@@ -301,13 +376,10 @@ def task_repositories(context: InstallContext, task_id: str) -> None:
         task_id,
         ["gpg", "--batch", "--yes", "--dearmor", "--output", "/usr/share/keyrings/com.rabbitmq.team.gpg", str(rabbit_key)],
     )
+    _release, codename = require_ubuntu()
     write_file(
         Path("/etc/apt/sources.list.d/rabbitmq.list"),
-        """deb [arch=amd64 signed-by=/usr/share/keyrings/com.rabbitmq.team.gpg] https://deb1.rabbitmq.com/rabbitmq-erlang/ubuntu/noble noble main
-deb [arch=amd64 signed-by=/usr/share/keyrings/com.rabbitmq.team.gpg] https://deb2.rabbitmq.com/rabbitmq-erlang/ubuntu/noble noble main
-deb [arch=amd64 signed-by=/usr/share/keyrings/com.rabbitmq.team.gpg] https://deb1.rabbitmq.com/rabbitmq-server/ubuntu/noble noble main
-deb [arch=amd64 signed-by=/usr/share/keyrings/com.rabbitmq.team.gpg] https://deb2.rabbitmq.com/rabbitmq-server/ubuntu/noble noble main
-""",
+        rabbitmq_repo_lines(codename),
     )
     write_file(
         Path("/etc/apt/preferences.d/rabbitmq"),
@@ -326,14 +398,8 @@ Pin-Priority: 1000
 def task_packages(context: InstallContext, task_id: str) -> None:
     context.progress(task_id, 5, "更新软件包索引")
     run_command(context, task_id, ["apt-get", "update"])
-    packages = [
-        "wget", "curl", "unzip", "tar", "build-essential", "net-tools", "ca-certificates", "gnupg", "rsync",
-        "tcl", "libsystemd-dev", "pkg-config", "libpcre3", "libpcre3-dev", "zlib1g", "zlib1g-dev", "libssl-dev",
-        "apparmor-utils", "mariadb-server", "mariadb-client", "openjdk-17-jdk",
-        "erlang-base", "erlang-asn1", "erlang-crypto", "erlang-eldap", "erlang-ftp", "erlang-inets", "erlang-mnesia",
-        "erlang-os-mon", "erlang-parsetools", "erlang-public-key", "erlang-runtime-tools", "erlang-snmp", "erlang-ssl",
-        "erlang-syntax-tools", "erlang-tftp", "erlang-tools", "erlang-xmerl", "rabbitmq-server",
-    ]
+    selected = parse_direct_profiles(str(context.config.get("profiles") or ""))
+    packages = _packages_for_profiles(selected)
     context.progress(task_id, 20, "安装系统软件包")
     run_command(context, task_id, ["apt-get", "install", "-y", "--no-install-recommends", *packages], timeout=3600)
     context.progress(task_id, 100, "系统软件包安装完成")
@@ -579,7 +645,7 @@ def task_backend(context: InstallContext, task_id: str) -> None:
     xms, xmx = calculate_jvm_memory()
     context.log(task_id, f"JVM 参数自动设置为 -Xms{xms}m -Xmx{xmx}m")
     write_file(Path("/etc/cict/cict.conf"), cict_environment(context.secrets, xms, xmx), mode=0o640, owner="root", group="cict")
-    write_file(Path("/etc/cict/application.properties"), cict_properties(), mode=0o640, owner="root", group="cict")
+    write_file(Path("/etc/cict/application.properties"), cict_properties(context.config), mode=0o640, owner="root", group="cict")
     write_file(Path("/etc/systemd/system/cict.service"), cict_service())
     context.progress(task_id, 35, "部署后端 JAR")
     source_jar = Path(context.config["backend_jar"]).resolve()
@@ -662,6 +728,46 @@ def task_acceptance(context: InstallContext, task_id: str) -> None:
     except urllib.error.URLError as exc:
         raise InstallError(f"Nginx 首页访问失败: {exc}") from exc
     context.progress(task_id, 100, "全部验收检查通过")
+
+
+UBUNTU_CODENAME = {"22.04": "jammy", "24.04": "noble"}
+
+
+def ubuntu_codename(version_id: str) -> str:
+    try:
+        return UBUNTU_CODENAME[version_id]
+    except KeyError as exc:
+        raise InstallError("在线直装只支持 Ubuntu 22.04（jammy）和 24.04（noble）") from exc
+
+
+def require_ubuntu() -> tuple[dict[str, str], str]:
+    release = parse_os_release()
+    version = release.get("VERSION_ID", "")
+    if release.get("ID") != "ubuntu" or version not in UBUNTU_CODENAME:
+        raise InstallError(f"需要 Ubuntu 22.04 或 24.04，当前为 {release.get('PRETTY_NAME', 'unknown')}")
+    return release, UBUNTU_CODENAME[version]
+
+
+def mariadb_repo_line(codename: str) -> str:
+    return (
+        "deb [arch=amd64 signed-by=/etc/apt/keyrings/mariadb-keyring.gpg] "
+        f"https://deb.mariadb.org/11.4/ubuntu {codename} main\n"
+    )
+
+
+def rabbitmq_repo_lines(codename: str) -> str:
+    parts = []
+    for host in (
+        "deb1.rabbitmq.com/rabbitmq-erlang",
+        "deb2.rabbitmq.com/rabbitmq-erlang",
+        "deb1.rabbitmq.com/rabbitmq-server",
+        "deb2.rabbitmq.com/rabbitmq-server",
+    ):
+        parts.append(
+            "deb [arch=amd64 signed-by=/usr/share/keyrings/com.rabbitmq.team.gpg] "
+            f"https://{host}/ubuntu/{codename} {codename} main"
+        )
+    return "\n".join(parts) + "\n"
 
 
 def parse_os_release() -> dict[str, str]:
@@ -1121,8 +1227,14 @@ RUSTFS_SECRET_KEY={secrets['rustfs_secret']}
 """
 
 
-def cict_properties() -> str:
-    return """pike.api.white-list[0]=/api/generator/**
+def cict_properties(config: dict[str, Any] | None = None) -> str:
+    cfg = config or {}
+    db_host = str(cfg.get("db_host") or "127.0.0.1")
+    db_port = str(cfg.get("db_port") or "3306")
+    mq_host = str(cfg.get("mq_host") or "127.0.0.1")
+    mq_port = str(cfg.get("mq_port") or "5672")
+    rustfs = str(cfg.get("rustfs_upstream") or "http://127.0.0.1:9000")
+    return f"""pike.api.white-list[0]=/api/generator/**
 pike.api.white-list[1]=/ssoLogin/sso/social-callback/**
 pike.api.white-list[2]=/ssoLogin/auth-binding/**
 pike.api.white-list[3]=/py
@@ -1132,20 +1244,20 @@ pike.api.white-list[6]=/brand-config/public
 pike.api.white-list[7]=/brand-config/asset/**
 pike.api.white-list[8]=/auth/login
 autocrud.base-packages=com.polelink
-spring.datasource.url=jdbc:mariadb://127.0.0.1:3306/cict
+spring.datasource.url=jdbc:mariadb://{db_host}:{db_port}/cict
 spring.datasource.username=cict
-spring.datasource.password=${CICT_DATABASE_PASSWORD}
+spring.datasource.password=${{CICT_DATABASE_PASSWORD}}
 spring.quartz.properties.org.quartz.jobStore.tablePrefix=qrtz_
 spring.redis.host=127.0.0.1
 spring.redis.port=6379
-spring.rabbitmq.host=127.0.0.1
-spring.rabbitmq.port=5672
+spring.rabbitmq.host={mq_host}
+spring.rabbitmq.port={mq_port}
 spring.rabbitmq.username=cict
-spring.rabbitmq.password=${RABBITMQ_APP_PASSWORD}
-pike.file.s3.endpoint=http://127.0.0.1:9000
+spring.rabbitmq.password=${{RABBITMQ_APP_PASSWORD}}
+pike.file.s3.endpoint={rustfs}
 pike.file.s3.bucket=pike
-pike.file.s3.accessKey=${RUSTFS_ACCESS_KEY}
-pike.file.s3.secretKey=${RUSTFS_SECRET_KEY}
+pike.file.s3.accessKey=${{RUSTFS_ACCESS_KEY}}
+pike.file.s3.secretKey=${{RUSTFS_SECRET_KEY}}
 logging.file.path=/data/app/cict/logs
 logging.file.name=/data/app/cict/logs/cict.log
 server.address=127.0.0.1

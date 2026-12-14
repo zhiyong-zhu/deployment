@@ -40,6 +40,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
+import remote_install
+
 PORT = 8788
 SCRIPT_DIR = Path(__file__).resolve().parent
 GITHUB_REPO = "zhiyong-zhu/deployment"
@@ -2059,7 +2061,8 @@ HTML = r"""<!DOCTYPE html>
 <nav><button class="active" data-tab="overview">① 概览</button>
  <button data-tab="cfg">② 配置</button><button data-tab="upgrade">③ 升级</button>
  <button data-tab="status">④ 服务</button><button data-tab="logs">⑤ 日志</button>
- <button data-tab="data">⑥ 数据</button></nav>
+ <button data-tab="data">⑥ 数据</button>
+ <button data-tab="remote">⑦ 下游安装</button></nav>
 <main>
 
 <section id="tab-overview">
@@ -2188,6 +2191,84 @@ HTML = r"""<!DOCTYPE html>
  <div id="data-cards"></div>
 </section>
 
+<section id="tab-remote" style="display:none">
+ <div class="card"><h2>在下游机器上安装勾选的组件</h2>
+  <div class="hint">这台运维机用 SSH 私钥连到下游，只装勾选的组件。app 含 Redis、后端和 Nginx，不拆开。
+   数据库、MQ、RustFS 的地址填在装 app 的那一台。私钥只填本机路径，不会写入仓库。</div>
+  <div class="grid">
+   <div class="field"><label>主机</label><input id="rm-host" type="text" placeholder="10.0.0.8" autocomplete="off"></div>
+   <div class="field"><label>端口</label><input id="rm-port" type="text" value="22" autocomplete="off"></div>
+   <div class="field"><label>用户</label><input id="rm-user" type="text" placeholder="ubuntu" autocomplete="off"></div>
+   <div class="field"><label>私钥路径（本机文件）</label><input id="rm-key" type="text" placeholder="/root/.ssh/id_ed25519" autocomplete="off"></div>
+   <div class="field"><label>系统</label>
+    <select id="rm-os">
+     <option value="ubuntu-22.04">Ubuntu 22.04</option>
+     <option value="ubuntu-24.04" selected>Ubuntu 24.04</option>
+     <option value="rocky">Rocky</option>
+    </select></div>
+   <div class="field"><label>安装方式</label>
+    <select id="rm-method" onchange="toggleRemote()">
+     <option value="direct-offline">离线直装</option>
+     <option value="direct-online">在线直装</option>
+     <option value="docker" selected>Docker</option>
+    </select></div>
+   <div class="field" id="rm-docker-mode-field"><label>Docker 来源</label>
+    <select id="rm-docker-mode" onchange="toggleRemote()">
+     <option value="online" selected>在线拉取镜像</option>
+     <option value="offline">使用已解压的 Docker 离线包</option>
+    </select></div>
+  </div>
+  <div style="margin:12px 0">
+   <label style="margin-right:14px"><input type="checkbox" id="rm-mariadb" checked> MariaDB</label>
+   <label style="margin-right:14px"><input type="checkbox" id="rm-rustfs"> RustFS</label>
+   <label style="margin-right:14px"><input type="checkbox" id="rm-rabbitmq"> RabbitMQ</label>
+   <label><input type="checkbox" id="rm-app" onchange="toggleRemote()"> app（Redis + 后端 + Nginx）</label>
+  </div>
+  <div class="grid" id="rm-offline" style="display:none">
+   <div class="field"><label>下游上的离线包解压目录</label><input id="rm-package" type="text" placeholder="/opt/cict-direct-offline" autocomplete="off"></div>
+  </div>
+  <div class="grid" id="rm-docker">
+   <div class="field"><label>下游部署目录</label><input id="rm-target" type="text" value="/data/app/cict-docker" autocomplete="off"></div>
+  </div>
+  <div class="grid" id="rm-app-fields" style="display:none">
+   <div class="field"><label>数据库地址</label><input id="rm-db-host" type="text" placeholder="10.0.0.2 或 mariadb" autocomplete="off"></div>
+   <div class="field"><label>数据库端口</label><input id="rm-db-port" type="text" value="3306" autocomplete="off"></div>
+   <div class="field"><label>MQ 地址</label><input id="rm-mq-host" type="text" placeholder="10.0.0.3 或 rabbitmq" autocomplete="off"></div>
+   <div class="field"><label>MQ 端口</label><input id="rm-mq-port" type="text" value="5672" autocomplete="off"></div>
+   <div class="field"><label>RustFS 地址</label><input id="rm-rustfs" type="text" placeholder="http://10.0.0.4:9000" autocomplete="off"></div>
+   <div class="field"><label>下游上的 JAR（可选）</label><input id="rm-jar" type="text" placeholder="/opt/cict.jar" autocomplete="off"></div>
+   <div class="field"><label>下游上的前端（可选）</label><input id="rm-frontend" type="text" placeholder="/opt/dist.zip" autocomplete="off"></div>
+   <div class="field"><label>版本号（Docker 且提供 JAR 时必填）</label><input id="rm-tag" type="text" placeholder="2.1.2" autocomplete="off"></div>
+  </div>
+  <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px">
+   <button class="btn" onclick="runRemote(true)">查看将执行的命令</button>
+   <button class="btn orange" onclick="runRemote(false)">在下游执行安装</button>
+  </div>
+  <div class="hint" id="rm-hint">Ubuntu 22.04 和 24.04 都可以在线直装。Rocky 没有直装包，在线和离线都走 Docker。离线直装仍用已发布的包，安装脚本按系统分开。</div>
+ </div>
+ <div class="card"><h2>在本机打直装离线包</h2>
+  <div class="hint">在这台运维机上打包，不必换成目标系统。可选 Ubuntu 22.04 或 24.04。Rocky 不在这里打。打包使用临时 apt 目录，不改本机软件源。产物在 <code>installer/offline/dist/</code>。</div>
+  <div class="grid">
+   <div class="field"><label>要打的系统</label>
+    <select id="pk-os">
+     <option value="ubuntu-22.04">Ubuntu 22.04</option>
+     <option value="ubuntu-24.04" selected>Ubuntu 24.04</option>
+    </select></div>
+   <div class="field"><label>版本标记</label><input id="pk-tag" type="text" placeholder="20261214" autocomplete="off"></div>
+  </div>
+  <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px">
+   <button class="btn" onclick="runPack(true)">查看打包计划</button>
+   <button class="btn orange" onclick="runPack(false)">在本机开始打包</button>
+  </div>
+  <div class="hint" id="pk-hint">22.04 打出来的包使用 install-offline-2204.sh；24.04 使用修好的 install-offline-2404.sh。</div>
+ </div>
+ <div class="card"><h2>管理已装上的服务</h2>
+  <div class="hint">用上面的主机、端口、用户和私钥，SSH 到下游，只显示这台机器实际装了的组件。重启、备份、导出、更新都走 SSH。本机「数据」页的导出导入不动。备份写在下游 <code>/var/backups/cict/</code>；导出会再把文件取回这台运维机。</div>
+  <button class="btn" onclick="probeRemote()">读取已装组件</button>
+  <div id="rm-manage" style="margin-top:12px"></div>
+ </div>
+</section>
+
 </main>
 <div id="drawer"><div class="bar" onclick="toggleDrawerBody()">
  <b>任务输出</b><span id="job-state" class="hint" style="color:#9ca3af;margin:0"></span>
@@ -2218,7 +2299,7 @@ const RANDOM_BYTES={MARIADB_ROOT_PASSWORD:24,MARIADB_PASSWORD:24,REDIS_PASSWORD:
 function rnd(n){const a=new Uint8Array(n);crypto.getRandomValues(a);return[...a].map(b=>b.toString(16).padStart(2,'0')).join('')}
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{
  document.querySelectorAll('nav button').forEach(x=>x.classList.remove('active'));b.classList.add('active');
- ['overview','cfg','upgrade','status','logs','data'].forEach(t=>$('tab-'+t).style.display=t===b.dataset.tab?'':'none');
+ ['overview','cfg','upgrade','status','logs','data','remote'].forEach(t=>$('tab-'+t).style.display=t===b.dataset.tab?'':'none');
  if(b.dataset.tab==='overview')loadOverview();
  if(b.dataset.tab==='status')loadServices();
  if(b.dataset.tab==='data')loadDataKinds();});
@@ -2433,7 +2514,17 @@ async function refreshJob(){
  const st=s.running?'运行中...':(s.exit_code===null?'空闲':(s.exit_code===0?'已完成 ✓':'失败（退出码 '+s.exit_code+'）'));
  $('job-state').textContent=st;
  $('runstate').textContent=s.running?'任务运行中...':st;
- if(!s.running&&timer&&followTimer===null){clearInterval(timer);timer=null}}
+ if(!s.running&&timer&&followTimer===null){clearInterval(timer);timer=null}
+ const all=$('joblog').textContent||'';
+ const mark=all.match(/CICT_REMOTE_STATE (\{.*\})/);
+ if(mark){try{renderManage(JSON.parse(mark[1]))}catch(e){}}
+ const dl=all.match(/CICT_DOWNLOAD=(\\S+)/);
+ if(dl && !s.running && $('joblog').dataset.dl!==dl[1]){
+  $('joblog').dataset.dl=dl[1];
+  let href=dl[1];
+  if(tk()) href+=(href.indexOf('?')>=0?'&':'?')+'token='+encodeURIComponent(tk());
+  const a=document.createElement('a'); a.href=href; a.download=''; document.body.appendChild(a); a.click(); a.remove();
+ }}
 function openDrawer(){$('drawer').classList.add('open');$('joblog').style.display='block';$('drawer-caret').textContent='收起 ▲'}
 function toggleDrawerBody(){const p=$('joblog');const show=p.style.display==='none';p.style.display=show?'block':'none';$('drawer-caret').textContent=show?'收起 ▲':'展开 ▼'}
 const MONO='font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px';
@@ -2509,6 +2600,73 @@ async function loadLogs(){
 function toggleFollow(){
  if($('log-follow').checked){loadLogs();followTimer=setInterval(loadLogs,2000)}
  else if(followTimer){clearInterval(followTimer);followTimer=null}}
+function toggleRemote(){
+ const method=$('rm-method').value;
+ const dockerOff=method==='docker' && $('rm-docker-mode').value==='offline';
+ $('rm-offline').style.display=(method==='direct-offline'||dockerOff)?'':'none';
+ const label=$('rm-offline').querySelector('label');
+ if(label) label.textContent=dockerOff?'下游上的 Docker 离线包解压目录':'下游上的离线包解压目录';
+ $('rm-docker').style.display=method==='docker'?'':'none';
+ $('rm-docker-mode-field').style.display=method==='docker'?'':'none';
+ $('rm-app-fields').style.display=$('rm-app').checked?'':'none';
+ if($('rm-os').value==='rocky') $('rm-hint').textContent='Rocky 没有直装包，在线和离线都请选 Docker。不要用直装。';
+ else $('rm-hint').textContent='Ubuntu 22.04 与 24.04 都可以在线直装、离线直装或 Docker。22.04 在线会按 jammy 软件源安装。';
+}
+async function runRemote(dry){
+ const profiles=['mariadb','rustfs','rabbitmq','app'].filter(name=>$('rm-'+name).checked);
+ const body={host:$('rm-host').value.trim(),port:$('rm-port').value.trim(),user:$('rm-user').value.trim(),
+  key_path:$('rm-key').value.trim(),os:$('rm-os').value,method:$('rm-method').value,profiles:profiles,
+  docker_mode:$('rm-docker-mode').value,package_dir:$('rm-package').value.trim(),target_dir:$('rm-target').value.trim(),
+  db_host:$('rm-db-host').value.trim(),db_port:$('rm-db-port').value.trim(),
+  mq_host:$('rm-mq-host').value.trim(),mq_port:$('rm-mq-port').value.trim(),
+  rustfs_upstream:$('rm-rustfs').value.trim(),app_jar:$('rm-jar').value.trim(),
+  frontend:$('rm-frontend').value.trim(),tag:$('rm-tag').value.trim(),dry_run:dry};
+ const r=await(await api('/api/remote-install',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
+ if(!r.ok)return toast(r.error||'未能开始',false);
+ toast(dry?'已连接下游，命令见任务输出':'已在下游开始安装');
+ if(r.command)$('rm-hint').textContent=r.summary+'：'+r.command;
+ logFrom=0;$('joblog').textContent='';openDrawer();startPoll();
+}
+function sshFields(){return {host:$('rm-host').value.trim(),port:$('rm-port').value.trim(),
+ user:$('rm-user').value.trim(),key_path:$('rm-key').value.trim(),target_dir:$('rm-target').value.trim()}}
+async function runPack(planOnly){
+ const body={os:$('pk-os').value,tag:$('pk-tag').value.trim(),plan_only:planOnly};
+ const r=await(await api('/api/remote-pack',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
+ if(!r.ok)return toast(r.error||'未能打包',false);
+ $('pk-hint').textContent=r.command||r.summary||'已开始';
+ toast(planOnly?'打包计划见任务输出':'已在本机开始打包');
+ logFrom=0;$('joblog').textContent='';openDrawer();startPoll();
+}
+async function probeRemote(){
+ const body=Object.assign(sshFields(),{action:'probe'});
+ const r=await(await api('/api/remote-manage',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
+ if(!r.ok)return toast(r.error||'未能读取',false);
+ toast('正在读取已装组件');logFrom=0;$('joblog').textContent='';openDrawer();startPoll();
+}
+async function runManage(action, service){
+ const zh={restart:'重启',backup:'备份',export:'导出',update:'更新'}[action];
+ const body=Object.assign(sshFields(),{action:action,service:service});
+ const r=await(await api('/api/remote-manage',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
+ if(!r.ok)return toast(r.error||'未能开始',false);
+ toast(zh+' '+service+' 已发起');logFrom=0;$('joblog').textContent='';openDrawer();startPoll();
+}
+function renderManage(state){
+ const box=$('rm-manage');
+ const names={mariadb:'MariaDB',redis:'Redis',rabbitmq:'RabbitMQ',rustfs:'RustFS',cict:'后端',nginx:'Nginx'};
+ if(!state||!state.services||!state.services.length){box.textContent='这台机器没有检测到已安装的组件。';return}
+ let html='<div class="hint">检测到 '+state.mode+'：'+state.services.map(s=>names[s]||s).join('、')+'</div>';
+ state.services.forEach(svc=>{
+  if(!names[svc])return;
+  html+='<div style="margin:8px 0"><b>'+names[svc]+'</b> ';
+  ['restart','backup','export','update'].forEach(act=>{
+   const zh={restart:'重启',backup:'备份',export:'导出',update:'更新'}[act];
+   html+='<button class="btn" style="margin-right:6px" onclick="runManage(\\''+act+'\\',\\''+svc+'\\')">'+zh+'</button>';
+  });
+  html+='</div>';
+ });
+ box.innerHTML=html;
+}
+toggleRemote();
 load();
 </script></body></html>"""
 
@@ -2694,6 +2852,16 @@ class Handler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
+    def _remote_download(self, query):
+        token = (query.get("id") or [""])[0]
+        path = REMOTE_DOWNLOADS.get(token)
+        if path is None or not Path(path).is_file():
+            self._json({"ok": False, "error": "导出文件不存在或已下载过期"}, 404)
+            return
+        self._send_file(path, Path(path).name)
+        Path(path).unlink(missing_ok=True)
+        REMOTE_DOWNLOADS.pop(token, None)
+
     def _export_download(self, query):
         kind = (query.get("kind") or [""])[0]
         target = current_target((query.get("target_dir") or [None])[0])
@@ -2790,6 +2958,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(target_files_read(current_target((query.get("target_dir") or [None])[0])))
         elif path == "/api/update/check":
             self._json(update_check())
+        elif path == "/api/remote-download":
+            self._remote_download(query)
         elif path == "/api/data/kinds":
             self._json(data_catalog())
         elif path == "/api/data/export":
@@ -2831,6 +3001,12 @@ class Handler(BaseHTTPRequestHandler):
                                       payload.get("service", ""), payload.get("action", "")))
         elif path == "/api/install":
             self._json(self.start_install(self.read_json_body()))
+        elif path == "/api/remote-install":
+            self._json(start_remote(self.read_json_body()))
+        elif path == "/api/remote-pack":
+            self._json(start_remote_pack(self.read_json_body()))
+        elif path == "/api/remote-manage":
+            self._json(start_remote_manage(self.read_json_body()))
         elif path == "/api/direct":
             self._json(start_direct(self.read_json_body()))
         elif path == "/api/upgrade/backend":
@@ -2985,6 +3161,135 @@ class Handler(BaseHTTPRequestHandler):
         if payload.get("registry_mirror"):
             cmd += ["--registry-mirror", payload["registry_mirror"]]
         return {"ok": JOB.start(cmd, label="install.sh"), "cmd": " ".join(cmd)}
+
+
+def remote_layout():
+    """在线模式从仓库 deploy/ 取文件；离线包把脚本放在包根。"""
+    if MODE == "online":
+        return SRC, SCRIPT_DIR / "remote-scripts", SRC.parent / "installer" / "installer_engine.py"
+    return SRC, SCRIPT_DIR / "remote-scripts", SCRIPT_DIR / "installer_engine.py"
+
+
+def start_remote(payload):
+    if DATA_LOCK.locked():
+        return {"ok": False, "error": "数据导出或导入正在进行，请等它结束"}
+    if JOB.running:
+        return {"ok": False, "error": "已有任务在运行"}
+    deploy_dir, scripts_dir, engine = remote_layout()
+    planned = remote_install.plan(payload or {}, deploy_dir, scripts_dir, engine)
+    if not planned["ok"]:
+        return planned
+    key = Path(planned["key_path"]).expanduser()
+    if not key.is_file():
+        return {"ok": False, "error": "找不到私钥文件。填写这台运维机上的路径，不要把密钥写进仓库"}
+    argv = remote_install.ssh_argv(
+        planned["host"], planned["port"], planned["user"], key,
+        dry_run=planned["dry_run"], ssh_bin=os.environ.get("CICT_SSH_BIN", "ssh"),
+    )
+    script = planned["script"]
+    preview = planned["command"]
+    summary = planned["summary"]
+
+    def fn(append):
+        append(summary)
+        append(preview)
+        return remote_install.stream_ssh(argv, script, append)
+
+    if not JOB.start_fn("下游安装", fn):
+        return {"ok": False, "error": "已有任务在运行"}
+    return {"ok": True, "summary": summary, "command": preview}
+
+
+REMOTE_DOWNLOADS = {}
+
+
+def _remember_download(path):
+    token = secrets.token_hex(8)
+    REMOTE_DOWNLOADS[token] = Path(path)
+    return token
+
+
+def start_remote_pack(payload):
+    if MODE != "online":
+        return {"ok": False, "error": "打包需要在带 installer/offline 的运维机仓库里运行"}
+    build = SRC.parent / "installer" / "offline" / "build-offline.sh"
+    if not build.is_file():
+        return {"ok": False, "error": f"找不到 {build}"}
+    planned = remote_install.plan_offline_build(payload or {}, build)
+    if not planned["ok"]:
+        return planned
+    if JOB.running:
+        return {"ok": False, "error": "已有任务在运行"}
+    argv = list(planned["argv"])
+    if not planned["plan_only"] and hasattr(os, "geteuid") and os.geteuid() != 0:
+        argv = ["sudo", "-n", *argv]
+
+    def fn(append):
+        append(planned["command"])
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        assert proc.stdout is not None
+        try:
+            for line in proc.stdout:
+                append(line.rstrip("\n"))
+            return proc.wait()
+        finally:
+            proc.stdout.close()
+
+    if not JOB.start_fn("本机打包", fn):
+        return {"ok": False, "error": "已有任务在运行"}
+    return {"ok": True, "summary": planned["install_script"], "command": planned["command"],
+            "codename": planned["codename"]}
+
+
+def start_remote_manage(payload):
+    if DATA_LOCK.locked():
+        return {"ok": False, "error": "数据导出或导入正在进行，请等它结束"}
+    if JOB.running:
+        return {"ok": False, "error": "已有任务在运行"}
+    planned = remote_install.plan_remote_manage(payload or {})
+    if not planned["ok"]:
+        return planned
+    key = Path(planned["key_path"]).expanduser()
+    if not key.is_file():
+        return {"ok": False, "error": "找不到私钥文件。填写这台运维机上的路径，不要把密钥写进仓库"}
+    argv = remote_install.ssh_argv(
+        planned["host"], planned["port"], planned["user"], key,
+        dry_run=planned["dry_run"], ssh_bin=os.environ.get("CICT_SSH_BIN", "ssh"),
+    )
+    script = planned["script"]
+    action = planned["action"]
+
+    def fn(append):
+        append(planned["command"])
+        lines = []
+
+        def collect(line):
+            lines.append(line)
+            append(line)
+
+        code = remote_install.stream_ssh(argv, script, collect)
+        if action == "export" and code == 0 and not planned["dry_run"]:
+            remote_path = next((line.split("=", 1)[1].strip() for line in lines if line.startswith("CICT_BACKUP_PATH=")), "")
+            if not remote_path.startswith("/var/backups/cict/cict-") or ".." in remote_path:
+                append("导出路径不在 /var/backups/cict")
+                return 1
+            local_dir = Path(tempfile.mkdtemp(prefix="cict-remote-export-"))
+            local = local_dir / Path(remote_path).name
+            scp = remote_install.scp_argv(
+                planned["host"], planned["port"], planned["user"], key, remote_path, local,
+                ssh_bin=os.environ.get("CICT_SSH_BIN", "ssh"),
+            )
+            proc = subprocess.run(scp, capture_output=True, text=True)
+            if proc.returncode != 0 or not local.is_file():
+                append((proc.stderr or proc.stdout or "取回导出文件失败").strip())
+                return proc.returncode or 1
+            token = _remember_download(local)
+            append(f"CICT_DOWNLOAD=/api/remote-download?id={token}")
+        return code
+
+    if not JOB.start_fn("远程管理", fn):
+        return {"ok": False, "error": "已有任务在运行"}
+    return {"ok": True, "summary": planned["summary"], "command": planned["command"]}
 
 
 def main():

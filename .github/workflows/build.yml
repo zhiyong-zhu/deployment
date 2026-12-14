@@ -20,7 +20,7 @@ jobs:
       - name: Shell 语法（bash -n）
         run: |
           shopt -s nullglob
-          for f in deploy/bundle/*.sh installer/*.sh installer/offline/*.sh; do
+          for f in deploy/bundle/*.sh installer/*.sh installer/offline/*.sh deploy/gui/remote-scripts/*.sh; do
             echo "checking $f"; bash -n "$f"
           done
           bash installer/offline/build-offline.sh --help | head -1 | grep -q "用法"
