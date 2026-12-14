@@ -2518,7 +2518,7 @@ async function refreshJob(){
  const all=$('joblog').textContent||'';
  const mark=all.match(/CICT_REMOTE_STATE (\{.*\})/);
  if(mark){try{renderManage(JSON.parse(mark[1]))}catch(e){}}
- const dl=all.match(/CICT_DOWNLOAD=(\\S+)/);
+ const dl=all.match(/CICT_DOWNLOAD=(\S+)/);
  if(dl && !s.running && $('joblog').dataset.dl!==dl[1]){
   $('joblog').dataset.dl=dl[1];
   let href=dl[1];
@@ -2660,7 +2660,7 @@ function renderManage(state){
   html+='<div style="margin:8px 0"><b>'+names[svc]+'</b> ';
   ['restart','backup','export','update'].forEach(act=>{
    const zh={restart:'重启',backup:'备份',export:'导出',update:'更新'}[act];
-   html+='<button class="btn" style="margin-right:6px" onclick="runManage(\\''+act+'\\',\\''+svc+'\\')">'+zh+'</button>';
+   html+='<button class="btn" style="margin-right:6px" onclick="runManage(\''+act+'\',\''+svc+'\')">'+zh+'</button>';
   });
   html+='</div>';
  });

@@ -64,6 +64,10 @@ class RemotePlanTest(unittest.TestCase):
         self.assertIn("Rocky", page)
         self.assertIn("数据库地址", page)
         self.assertIn("runRemote", page)
+        self.assertIn("onclick=\"runManage(\\''+act+'\\',\\''+svc+'\\')\"", page)
+        self.assertNotIn("runManage(\\\\''", page)
+        self.assertIn("CICT_DOWNLOAD=(\\S+)", page)
+        self.assertNotIn("CICT_DOWNLOAD=(\\\\S+)", page)
 
     def test_rejects_mismatched_os_and_method(self):
         cases = [
