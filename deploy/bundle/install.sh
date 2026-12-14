@@ -20,12 +20,29 @@ FORCE_ENV=0
 PROFILES_ARG=""
 PROFILES_EXPLICIT=0
 ACTIVE_PROFILES=""
+DB_HOST=""
+DB_PORT=""
+MQ_HOST=""
+MQ_PORT=""
+RUSTFS_UPSTREAM=""
+RABBIT_BIND=""
 SKIP_TAG_SYNC=0
 DOCKER_APT_MIRROR=""
 REGISTRY_MIRRORS=""
 
 log() { printf '[install] %s\n' "$*"; }
 die() { log "错误: $*" >&2; exit 1; }
+
+copy_gui_extra() {
+  local src="$1"
+  if [[ -f "$src/remote_install.py" ]]; then
+    install -m 0644 "$src/remote_install.py" "$CONSOLE_DIR/gui/remote_install.py"
+  fi
+  if [[ -d "$src/remote-scripts" ]]; then
+    mkdir -p "$CONSOLE_DIR/gui/remote-scripts"
+    cp -a "$src/remote-scripts/." "$CONSOLE_DIR/gui/remote-scripts/"
+  fi
+}
 
 # 本机组件。空字符串表示四个全开，与「不写 COMPOSE_PROFILES」相同。
 normalize_profiles() {
@@ -89,6 +106,14 @@ usage() {
   --profiles LIST   本机组件，逗号分隔：mariadb,rustfs,rabbitmq,app。
                     写入 .env 的 COMPOSE_PROFILES。不传则沿用已有 .env，仍没有则四个全开。
                     不含 app 时不部署后端和 Nginx
+  --db-host HOST    装 app 时写入 CICT_DB_HOST（本机可填 mariadb，跨机填 IP）
+  --db-port PORT    装 app 时写入 CICT_DB_PORT
+  --mq-host HOST    装 app 时写入 CICT_MQ_HOST
+  --mq-port PORT    装 app 时写入 CICT_MQ_PORT
+  --rustfs-upstream URL
+                    装 app 时写入 CICT_RUSTFS_UPSTREAM，须以 http:// 或 https:// 开头
+  --rabbit-bind ADDR
+                    写入 RABBITMQ_BIND_ADDRESS。别的机器要连这台队列时填 0.0.0.0
   --online          在线模式。--app-jar / --frontend 均可选：都不提供时只装 Docker 与
                     本机 profile 里的依赖服务，不启动后端和 Nginx；补应用包后带参数重跑即可
   --docker-apt-mirror BASE  指定 Docker apt 源基地址（如 https://mirrors.aliyun.com/docker-ce）。
@@ -105,6 +130,12 @@ while [[ $# -gt 0 ]]; do
     --skip-engine) SKIP_ENGINE=1; shift ;;
     --force-env) FORCE_ENV=1; shift ;;
     --profiles) PROFILES_ARG="${2:-}"; PROFILES_EXPLICIT=1; shift 2 ;;
+    --db-host) DB_HOST="${2:-}"; shift 2 ;;
+    --db-port) DB_PORT="${2:-}"; shift 2 ;;
+    --mq-host) MQ_HOST="${2:-}"; shift 2 ;;
+    --mq-port) MQ_PORT="${2:-}"; shift 2 ;;
+    --rustfs-upstream) RUSTFS_UPSTREAM="${2:-}"; shift 2 ;;
+    --rabbit-bind) RABBIT_BIND="${2:-}"; shift 2 ;;
     --console-only) CONSOLE_ONLY=1; shift ;;
     --online) ONLINE=1; shift ;;
     --app-jar) APP_JAR="${2:-}"; shift 2 ;;
@@ -136,9 +167,11 @@ install_console() {
   if [[ "$ONLINE" -eq 1 ]]; then
     install -m 0644 "$DEPLOY_DIR/gui/deploy-gui.py" "$CONSOLE_DIR/gui/"
     [[ -f "$DEPLOY_DIR/gui/VERSION" ]] && install -m 0644 "$DEPLOY_DIR/gui/VERSION" "$CONSOLE_DIR/gui/"
+    copy_gui_extra "$DEPLOY_DIR/gui"
     install -m 0755 "$DEPLOY_DIR/bundle/install.sh" "$CONSOLE_DIR/bundle/"
   else
     install -m 0644 "$SCRIPT_DIR/deploy-gui.py" "$CONSOLE_DIR/gui/"
+    copy_gui_extra "$SCRIPT_DIR"
     [[ -f "$SCRIPT_DIR/VERSION" ]] && install -m 0644 "$SCRIPT_DIR/VERSION" "$CONSOLE_DIR/gui/VERSION"
     install -m 0755 "$SCRIPT_DIR/install.sh" "$CONSOLE_DIR/bundle/"
   fi
@@ -612,6 +645,47 @@ else
     fi
   done < "$SRC/.env.example"
   chmod 600 "$TARGET_DIR/.env"
+fi
+
+apply_env_override() {
+  local key="$1" value="$2"
+  [[ -n "$value" ]] || return 0
+  python3 - "$TARGET_DIR/.env" "$key" "$value" <<'PY'
+import pathlib, sys
+path, key, value = sys.argv[1:]
+file = pathlib.Path(path)
+lines = file.read_text(encoding="utf-8").splitlines()
+out, found = [], False
+for line in lines:
+    if line.startswith(key + "="):
+        out.append(f"{key}={value}")
+        found = True
+    else:
+        out.append(line)
+if not found:
+    out.append(f"{key}={value}")
+file.write_text("\n".join(out) + "\n", encoding="utf-8")
+PY
+  log "已写入 $key"
+}
+
+if [[ -n "$DB_HOST$DB_PORT$MQ_HOST$MQ_PORT$RUSTFS_UPSTREAM" ]] && ! profile_enabled app; then
+  log "本机不含 app，忽略数据库 / MQ / RustFS 地址"
+else
+  [[ -z "$DB_HOST" || "$DB_HOST" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]] || die "CICT_DB_HOST 不合法: $DB_HOST"
+  [[ -z "$MQ_HOST" || "$MQ_HOST" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]] || die "CICT_MQ_HOST 不合法: $MQ_HOST"
+  [[ -z "$DB_PORT" || "$DB_PORT" =~ ^[0-9]+$ ]] || die "CICT_DB_PORT 不合法: $DB_PORT"
+  [[ -z "$MQ_PORT" || "$MQ_PORT" =~ ^[0-9]+$ ]] || die "CICT_MQ_PORT 不合法: $MQ_PORT"
+  [[ -z "$RUSTFS_UPSTREAM" || "$RUSTFS_UPSTREAM" =~ ^https?://[^[:space:]]+$ ]] || die "CICT_RUSTFS_UPSTREAM 必须以 http:// 或 https:// 开头"
+  apply_env_override CICT_DB_HOST "$DB_HOST"
+  apply_env_override CICT_DB_PORT "$DB_PORT"
+  apply_env_override CICT_MQ_HOST "$MQ_HOST"
+  apply_env_override CICT_MQ_PORT "$MQ_PORT"
+  apply_env_override CICT_RUSTFS_UPSTREAM "$RUSTFS_UPSTREAM"
+fi
+if [[ -n "$RABBIT_BIND" ]]; then
+  [[ "$RABBIT_BIND" =~ ^[0-9.]+$ || "$RABBIT_BIND" =~ ^[0-9A-Fa-f:]+$ ]] || die "RABBITMQ_BIND_ADDRESS 不合法: $RABBIT_BIND"
+  apply_env_override RABBITMQ_BIND_ADDRESS "$RABBIT_BIND"
 fi
 
 # ===== 5. 目录属主 =====
