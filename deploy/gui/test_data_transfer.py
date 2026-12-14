@@ -614,7 +614,7 @@ class DataTransferTest(unittest.TestCase):
 
         with urllib.request.urlopen(base + "/", timeout=5) as resp:
             page = resp.read().decode()
-        self.assertIn("⑥ 数据", page)
+        self.assertIn("③ 数据", page)
         self.assertIn("MariaDB 数据", page)
         self.assertIn("Redis 持久化", page)
         self.assertIn("RabbitMQ 持久化", page)

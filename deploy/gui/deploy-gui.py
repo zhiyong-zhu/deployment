@@ -2044,6 +2044,10 @@ HTML = r"""<!DOCTYPE html>
  .machine{border:1px solid #e5e7eb;border-radius:8px;padding:14px;margin:12px 0;background:#fafafa}
  .machine h3{font-size:14px;margin:0 0 10px}
  #rm-hint{white-space:pre-wrap}
+ #fleet-bar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:10px 24px;background:#fff;border-bottom:1px solid #e5e7eb}
+ #fleet-summary{font-size:13px;color:#374151;flex:1;min-width:240px;line-height:1.6}
+ .steps{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 14px;padding:0;list-style:none}
+ .steps li{font-size:13px;background:#eff6ff;color:#1e3a8a;border-radius:999px;padding:4px 10px}
  .warnbox{background:#fffbeb;border:1px solid #fcd34d;color:#92400e;font-size:12px;padding:8px 12px;border-radius:6px;margin-top:10px;display:none}
  .warnbox.show{display:block}
  #drawer{position:fixed;left:0;right:0;bottom:0;background:#111827;color:#e5e7eb;z-index:40}
@@ -2061,67 +2065,28 @@ HTML = r"""<!DOCTYPE html>
  <span class="badge" id="mode"></span><span class="badge" id="root"></span>
  <span class="badge" id="token-state"></span>
  <span class="badge" id="ver" style="margin-left:auto"></span></header>
-<nav><button class="active" data-tab="overview">① 概览</button>
- <button data-tab="cfg">② 配置</button><button data-tab="upgrade">③ 升级</button>
- <button data-tab="status">④ 服务</button><button data-tab="logs">⑤ 日志</button>
- <button data-tab="data">⑥ 数据</button>
- <button data-tab="remote">⑦ 下游安装</button></nav>
+<nav><button class="active" data-tab="deploy">① 部署</button>
+ <button data-tab="run">② 运行</button>
+ <button data-tab="data">③ 数据</button>
+ <button data-tab="change">④ 变更</button></nav>
+<div id="fleet-bar">
+ <button class="btn" id="add-machine" type="button" onclick="addMachine()">添加机器</button>
+ <div id="fleet-summary">先添加机器。一台把 MariaDB、RustFS、RabbitMQ、app 都勾上就是全套；多台就按机器拆开。部署时用 hostname -I 识别每台 IP，密码从 /etc/cict/secrets.env 或部署目录 .env 回读到装 app 的机器，不用手填。</div>
+</div>
 <main>
 
-<section id="tab-overview">
- <div class="card"><h2>部署信息</h2><div class="grid" id="ov-deploy"></div>
-  <div style="display:flex;gap:10px;margin-top:14px;flex-wrap:wrap">
-   <button class="btn" onclick="loadOverview()">刷新概览</button>
-   <button class="btn" onclick="doVerify()">健康验证</button>
-   <span class="hint" id="docker-info" style="display:inline;margin:0"></span></div>
-  <table id="vtab" style="margin-top:14px;display:none"><thead><tr><th>检查项</th><th style="width:80px">状态</th><th>详情</th></tr></thead><tbody></tbody></table>
+<section id="tab-deploy">
+ <ol class="steps"><li>1. 添加机器</li><li>2. 勾选组件和安装方式</li><li>3. 按清单部署</li></ol>
+ <div class="card"><h2>要安装的机器</h2>
+  <div class="hint">点上方「添加机器」。每台填写主机、SSH 用户、私钥、系统、安装方式和组件。组件仍是 MariaDB、RustFS、RabbitMQ、app。app 含 Redis、后端和 Nginx，不拆开。一台四个都勾上就是全套。部署时 SSH 执行 <code>hostname -I</code>，取第一个非回环 IPv4，当作数据库、队列和 RustFS 的地址，不用手填。密码写在 <code>/etc/cict/secrets.env</code>（直装）或部署目录 <code>.env</code>（Docker），再自动读回来写到装 app 的那台。同一台 Docker 用 mariadb、rabbitmq、rustfs 服务名。私钥只填本机路径。</div>
+  <div id="rm-machines"></div>
+  <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px">
+   <button class="btn" onclick="runRemote(true)">查看将执行的命令</button>
+   <button class="btn orange" id="act-deploy" onclick="runRemote(false)">按清单部署</button>
+  </div>
+  <div class="hint" id="rm-hint">Ubuntu 22.04 和 24.04 都可以在线直装、离线直装或 Docker。22.04 在线按 jammy 软件源安装。Rocky 没有直装包，在线和离线都走 Docker。</div>
  </div>
- <div class="card"><h2>访问地址总表</h2><table id="ov-urls"><thead><tr><th>名称</th><th>地址</th><th>说明</th></tr></thead><tbody></tbody></table></div>
- <div class="card"><h2>服务状态</h2>
-  <table id="stab"><thead><tr><th>服务</th><th>容器</th><th style="width:90px">状态</th><th>健康</th><th>重启</th><th>已运行</th><th>端口映射</th></tr></thead><tbody></tbody></table>
-  <table id="ptab" style="margin-top:10px"><thead><tr><th>端口检测</th><th>地址</th><th style="width:90px">状态</th></tr></thead><tbody></tbody></table>
-  <div class="hint">显示"容器不存在"表示尚未安装或容器未创建。</div></div>
-</section>
-
-<section id="tab-cfg" style="display:none">
- <div class="card"><h2>部署参数（写入 .env）</h2><div class="grid" id="params"></div></div>
- <div class="card"><h2>密码（留空的项保持现有值不动）</h2>
-  <div class="grid" id="secrets"></div>
-  <button class="mini" onclick="fillRandomAll()">全部生成随机值</button>
-  <button class="mini" onclick="toggleShow()">显示/隐藏密码</button>
-  <div class="warnbox" id="dollar-warn">密码包含 $：Compose 的 .env 中需写成 $$，建议改用随机十六进制值</div>
-  <div class="warnbox" id="env-invalid"></div>
- </div>
- <div class="card"><h2>部署目录配置文件（docker-compose / nginx / application.properties）</h2>
-  <div id="tfiles"></div>
-  <button class="btn" onclick="saveTargetFiles()">保存配置文件</button>
-  <div class="hint">保存会先做 <code>docker compose config</code> / <code>nginx -t</code> 校验；改完还需要点下方「应用变更」让容器重建。</div>
- </div>
- <div class="card"><h2>应用变更</h2>
-  <button class="btn green" onclick="applyChanges()">应用变更（docker compose up -d）</button>
-  <div class="hint">会重建配置有变化的容器（改 .env / 端口 / application.properties 后点这里）。
-   注意：<b>重启容器不会重读 .env</b>——改 .env 必须走「应用变更」。任务输出见页面底部抽屉。</div>
- </div>
- <button class="btn" onclick="saveEnv()">保存 .env</button>
- <div class="hint">保存 .env 只写文件（权限 600），不重建容器；要生效点「应用变更」。</div>
-</section>
-
-<section id="tab-upgrade" style="display:none">
- <div class="card needs-app"><h2>独立升级后端（JAR）</h2>
-  <div class="up">选择新的后端 JAR 文件（Spring Boot 可执行 jar）：
-   <input type="file" id="jar-file" accept=".jar"></div>
-  <div class="field" style="max-width:420px"><label>新版本标签（写入镜像 tag，留空则用日期时间自动生成）</label>
-   <input id="jar-tag" type="text" placeholder="如 20261111-1"></div>
-  <button class="btn" onclick="upgradeBackend()">上传并升级后端</button>
-  <div class="hint">流程：替换 <code>&lt;部署目录&gt;/cict/app.jar</code>（旧包自动备份，保留 3 份）→ 重建镜像 → 重建 cict 容器。构建约 1-3 分钟，输出见底部抽屉。</div>
- </div>
- <div class="card needs-app"><h2>独立升级前端</h2>
-  <div class="up">选择前端产物 zip（根目录或 dist/ 下需含 index.html）：
-   <input type="file" id="fe-file" accept=".zip"></div>
-  <button class="btn" onclick="upgradeFrontend()">上传并升级前端</button>
-  <div class="hint">同步到 <code>nginx/html</code>（bind mount 实时生效，无需重启）；完成后浏览器 Ctrl+F5 强刷。</div>
- </div>
- <div class="card"><h2>完整安装 / 重新部署</h2>
+ <div class="card"><h2>只在这台运维机上用 Docker 安装</h2>
   <div class="grid" id="online-box" style="display:none"></div>
   <label style="font-size:13px"><input type="checkbox" id="skip-engine"> 已安装 Docker，跳过 Engine 安装（--skip-engine）</label>
   <div class="grid" style="margin-top:12px">
@@ -2132,78 +2097,18 @@ HTML = r"""<!DOCTYPE html>
   </div><br>
   <button class="btn orange" onclick="runInstall()">执行安装/升级</button>
   <span class="hint" id="runstate" style="display:inline;margin-left:12px"></span>
-  <div class="hint">与命令行重跑 install.sh 等价：保留已有密码与数据。本机组件在②配置的 <code>COMPOSE_PROFILES</code>：mariadb、rustfs、rabbitmq、app。含 app 时才需要 JAR 或前端；只装库和文件可以不填。</div>
+  <div class="hint">与命令行重跑 install.sh 等价：保留已有密码与数据。本机组件在「变更」页的 <code>COMPOSE_PROFILES</code>：mariadb、rustfs、rabbitmq、app。含 app 时才需要 JAR 或前端；只装库和文件可以不填。多台请用上面的清单，不要在这里手填数据库地址。</div>
  </div>
- <div class="card"><h2>Ubuntu 直装（与上面的 Docker 拆分在同一页）</h2>
+ <div class="card"><h2>只在这台运维机上直装</h2>
   <div class="field" style="max-width:420px"><label>直装方式</label>
    <select id="direct-mode" onchange="toggleDirect()">
-    <option value="online">在线：本机联网，按仓库里的 Ubuntu 24.04 直装步骤</option>
+    <option value="online">在线：本机联网直装</option>
     <option value="offline">离线：用已解压的 installer/offline 包执行 install-offline.sh</option>
     <option value="offline-build">离线制包：在联网机器上执行 build-offline.sh</option>
    </select></div>
   <div class="grid" id="direct-fields"></div>
   <button class="btn orange" onclick="runDirect()">执行直装</button>
   <div class="hint" id="direct-hint"></div>
- </div>
- <div class="card"><h2>更新本控制台</h2>
-  <div class="hint" id="upd-state">当前版本: <b id="upd-cur"></b></div>
-  <div style="display:flex;gap:10px;margin-top:10px;flex-wrap:wrap">
-   <button class="btn" onclick="updateCheck()">检查更新（GitHub）</button>
-   <button class="btn green" id="upd-github-btn" style="display:none" onclick="updateApplyGithub()">一键更新到最新版</button>
-  </div>
-  <div class="up" style="margin-top:14px">内网/离线环境：上传新版 cict-installer.run 自更新：
-   <input type="file" id="run-file" accept=".run">
-   <button class="btn" onclick="updateApplyUpload()">上传并更新</button></div>
-  <div class="hint">更新只覆盖控制台自身文件（gui/bundle/compose 模板），不动部署目录、.env 密码与访问令牌。</div>
- </div>
-</section>
-
-<section id="tab-status" style="display:none">
- <div class="card"><h2>服务控制</h2>
-  <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
-   <button class="btn" onclick="loadServices()">立即刷新</button>
-   <button class="btn green" onclick="applyChanges()">应用配置变更</button>
-   <label style="font-size:13px"><input type="checkbox" id="auto-refresh" onchange="toggleAuto()"> 每 5 秒自动刷新</label>
-  </div>
-  <table id="ctab" style="margin-top:14px"><thead><tr><th>服务</th><th>容器</th><th style="width:90px">状态</th><th>健康</th><th>重启</th><th>已运行</th><th style="width:230px">操作</th></tr></thead><tbody></tbody></table>
-  <div class="hint">「重启」= <code>docker compose restart</code>（Java 进程重启，<b>不重读 .env</b>）；改配置后请点「应用配置变更」。
-   启停只作用于本机启用的组件。没写进 COMPOSE_PROFILES 的显示为「本机未安装」，不会当成故障。</div>
- </div>
- <div class="card"><h2>端口监听</h2><table id="ptab2"><thead><tr><th>端口检测</th><th>地址</th><th style="width:90px">状态</th></tr></thead><tbody></tbody></table></div>
-</section>
-
-<section id="tab-logs" style="display:none">
- <div class="card"><h2>容器日志</h2>
-  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-   <select id="log-svc"></select>
-   <select id="log-lines"><option>100</option><option selected>300</option><option>1000</option><option>2000</option></select>
-   <button class="btn" onclick="loadLogs()">加载日志</button>
-   <label style="font-size:13px"><input type="checkbox" id="log-follow" onchange="toggleFollow()"> 跟随（每 2 秒刷新）</label>
-   <span class="hint" id="log-meta"></span>
-  </div>
-  <pre id="svclog" style="margin-top:12px">选择服务后点击"加载日志"。</pre>
-  <div class="hint">来自 <code>docker logs --tail</code>（最多 2000 行），只读。跟随模式 = 每 2 秒重新拉取尾部。</div>
- </div>
-</section>
-
-<section id="tab-data" style="display:none">
- <div class="card"><h2>数据导出与导入</h2>
-  <div class="hint">分别取出 MariaDB 数据、Redis 持久化、RabbitMQ 持久化、RustFS 桶 pike 的文件。
-   四类分开导出、分开导入，文件是本页生成的 .tar.gz，不能交叉导入。导入会覆盖下面黄框里写明的内容，请先导出一份当前数据。</div>
- </div>
- <div id="data-cards"></div>
-</section>
-
-<section id="tab-remote" style="display:none">
- <div class="card"><h2>按机器安装组件</h2>
-  <div class="hint">点「添加机器」，每台填写主机、SSH 用户、私钥、系统、安装方式和要装的组件。组件仍是 MariaDB、RustFS、RabbitMQ、app。app 含 Redis、后端和 Nginx，不拆开。一台把四个都勾上就是全套；要拆开就再添加机器，每台只勾自己那几项。部署时 SSH 到每台执行 <code>hostname -I</code>，取第一个非回环 IPv4，当作数据库、队列和 RustFS 的地址，不用手填。密码由安装写进 <code>/etc/cict/secrets.env</code>（直装）或部署目录 <code>.env</code>（Docker），再自动读回来写到装 app 的那台。同一台 Docker 里，应用用 mariadb、rabbitmq、rustfs 这几个服务名。私钥只填本机路径，不会写入仓库。</div>
-  <div id="rm-machines"></div>
-  <button class="btn" id="add-machine" type="button" onclick="addMachine()">添加机器</button>
-  <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px">
-   <button class="btn" onclick="runRemote(true)">查看将执行的命令</button>
-   <button class="btn orange" onclick="runRemote(false)">在下游执行安装</button>
-  </div>
-  <div class="hint" id="rm-hint">Ubuntu 22.04 和 24.04 都可以在线直装、离线直装或 Docker。22.04 在线按 jammy 软件源安装。Rocky 没有直装包，在线和离线都走 Docker。</div>
  </div>
  <div class="card"><h2>在本机打直装离线包</h2>
   <div class="hint">在这台运维机上打包，不必换成目标系统。可选 Ubuntu 22.04 或 24.04。Rocky 不在这里打。打包使用临时 apt 目录，不改本机软件源。产物在 <code>installer/offline/dist/</code>。</div>
@@ -2221,11 +2126,119 @@ HTML = r"""<!DOCTYPE html>
   </div>
   <div class="hint" id="pk-hint">22.04 打出来的包使用 install-offline-2204.sh；24.04 使用修好的 install-offline-2404.sh。</div>
  </div>
- <div class="card"><h2>管理已装上的服务</h2>
-  <div class="hint">从上面添加的机器里选一台。SSH 过去，只显示这台机器实际装了的组件。重启、备份、导出、更新都走 SSH。本机「数据」页的导出导入不动。备份写在下游 <code>/var/backups/cict/</code>；导出会再把文件取回这台运维机。</div>
-  <div class="field" style="max-width:420px"><label>要管理的机器</label><select id="rm-manage-pick"></select></div>
+</section>
+
+<section id="tab-run" style="display:none">
+ <div class="card"><h2>本机状态</h2><div class="grid" id="ov-deploy"></div>
+  <div style="display:flex;gap:10px;margin-top:14px;flex-wrap:wrap">
+   <button class="btn" id="act-refresh" onclick="refreshRun()">刷新状态</button>
+   <button class="btn" onclick="doVerify()">健康验证</button>
+   <span class="hint" id="docker-info" style="display:inline;margin:0"></span></div>
+  <table id="vtab" style="margin-top:14px;display:none"><thead><tr><th>检查项</th><th style="width:80px">状态</th><th>详情</th></tr></thead><tbody></tbody></table>
+ </div>
+ <div class="card"><h2>访问地址总表</h2><table id="ov-urls"><thead><tr><th>名称</th><th>地址</th><th>说明</th></tr></thead><tbody></tbody></table></div>
+ <div class="card"><h2>服务状态</h2>
+  <table id="stab"><thead><tr><th>服务</th><th>容器</th><th style="width:90px">状态</th><th>健康</th><th>重启</th><th>已运行</th><th>端口映射</th></tr></thead><tbody></tbody></table>
+  <table id="ptab" style="margin-top:10px"><thead><tr><th>端口检测</th><th>地址</th><th style="width:90px">状态</th></tr></thead><tbody></tbody></table>
+  <div class="hint">显示"容器不存在"表示尚未安装或容器未创建。</div></div>
+ <div class="card"><h2>本机服务</h2>
+  <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
+   <button class="btn" onclick="loadServices()">立即刷新</button>
+   <button class="btn green" onclick="applyChanges()">应用配置变更</button>
+   <label style="font-size:13px"><input type="checkbox" id="auto-refresh" onchange="toggleAuto()"> 每 5 秒自动刷新</label>
+  </div>
+  <table id="ctab" style="margin-top:14px"><thead><tr><th>服务</th><th>容器</th><th style="width:90px">状态</th><th>健康</th><th>重启</th><th>已运行</th><th style="width:230px">操作</th></tr></thead><tbody></tbody></table>
+  <div class="hint">「重启」= <code>docker compose restart</code>（Java 进程重启，<b>不重读 .env</b>）；改配置后请到「变更」页点「应用变更」。
+   启停只作用于本机启用的组件。没写进 COMPOSE_PROFILES 的显示为「本机未安装」，不会当成故障。</div>
+  <table id="ptab2" style="margin-top:10px"><thead><tr><th>端口检测</th><th>地址</th><th style="width:90px">状态</th></tr></thead><tbody></tbody></table>
+ </div>
+ <div class="card"><h2>本机日志</h2>
+  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+   <select id="log-svc"></select>
+   <select id="log-lines"><option>100</option><option selected>300</option><option>1000</option><option>2000</option></select>
+   <button class="btn" onclick="loadLogs()">加载日志</button>
+   <label style="font-size:13px"><input type="checkbox" id="log-follow" onchange="toggleFollow()"> 跟随（每 2 秒刷新）</label>
+   <span class="hint" id="log-meta"></span>
+  </div>
+  <pre id="svclog" style="margin-top:12px">选择服务后点击"加载日志"。</pre>
+  <div class="hint">来自 <code>docker logs --tail</code>（最多 2000 行），只读。跟随模式 = 每 2 秒重新拉取尾部。</div>
+ </div>
+ <div class="card"><h2>重启一台已装好的机器</h2>
+  <div class="hint">选上面清单里的一台，读取它实际装了的组件，再重启。备份、导出在「数据」，更新在「变更」。</div>
+  <div class="field" style="max-width:420px"><label>机器</label><select class="machine-pick" id="rm-manage-pick"></select></div>
   <button class="btn" onclick="probeRemote()">读取已装组件</button>
-  <div id="rm-manage" style="margin-top:12px"></div>
+  <div class="manage-box" data-actions="restart" style="margin-top:12px"></div>
+ </div>
+</section>
+
+<section id="tab-data" style="display:none">
+ <div class="card"><h2>本机数据</h2>
+  <button class="btn" id="act-export" onclick="loadDataKinds()">导出本机数据</button>
+  <div class="hint">分别取出 MariaDB 数据、Redis 持久化、RabbitMQ 持久化、RustFS 桶 pike 的文件。
+   四类分开导出、分开导入，文件是本页生成的 .tar.gz，不能交叉导入。导入会覆盖下面黄框里写明的内容，请先导出一份当前数据。</div>
+ </div>
+ <div id="data-cards"></div>
+ <div class="card"><h2>从一台机器备份或导出</h2>
+  <div class="hint">选清单里的一台。备份写在那台机器的 <code>/var/backups/cict/</code>；导出会再把文件取回这台运维机。本机上面的导出导入不走 SSH。</div>
+  <div class="field" style="max-width:420px"><label>机器</label><select class="machine-pick"></select></div>
+  <button class="btn" onclick="probeRemote()">读取已装组件</button>
+  <div class="manage-box" data-actions="backup,export" style="margin-top:12px"></div>
+ </div>
+</section>
+
+<section id="tab-change" style="display:none">
+ <div class="card"><h2>本机部署参数（写入 .env）</h2>
+  <div class="hint">多机部署的数据库、队列和 RustFS 地址不用在这里填，部署时按 hostname -I 写到装 app 的机器。这里改的是本机 Docker 的 .env。</div>
+  <div class="grid" id="params"></div></div>
+ <div class="card"><h2>密码（留空的项保持现有值不动）</h2>
+  <div class="grid" id="secrets"></div>
+  <button class="mini" onclick="fillRandomAll()">全部生成随机值</button>
+  <button class="mini" onclick="toggleShow()">显示/隐藏密码</button>
+  <div class="warnbox" id="dollar-warn">密码包含 $：Compose 的 .env 中需写成 $$，建议改用随机十六进制值</div>
+  <div class="warnbox" id="env-invalid"></div>
+ </div>
+ <div class="card"><h2>部署目录配置文件（docker-compose / nginx / application.properties）</h2>
+  <div id="tfiles"></div>
+  <button class="btn" onclick="saveTargetFiles()">保存配置文件</button>
+  <div class="hint">保存会先做 <code>docker compose config</code> / <code>nginx -t</code> 校验；改完还需要点下方「应用变更」让容器重建。</div>
+ </div>
+ <div class="card"><h2>应用变更</h2>
+  <button class="btn green" id="act-apply" onclick="applyChanges()">应用变更（docker compose up -d）</button>
+  <div class="hint">会重建配置有变化的容器（改 .env / 端口 / application.properties 后点这里）。
+   注意：<b>重启容器不会重读 .env</b>——改 .env 必须走「应用变更」。任务输出见页面底部抽屉。</div>
+ </div>
+ <button class="btn" onclick="saveEnv()">保存 .env</button>
+ <div class="hint">保存 .env 只写文件（权限 600），不重建容器；要生效点「应用变更」。</div>
+ <div class="card needs-app"><h2>独立升级后端（JAR）</h2>
+  <div class="up">选择新的后端 JAR 文件（Spring Boot 可执行 jar）：
+   <input type="file" id="jar-file" accept=".jar"></div>
+  <div class="field" style="max-width:420px"><label>新版本标签（写入镜像 tag，留空则用日期时间自动生成）</label>
+   <input id="jar-tag" type="text" placeholder="如 20261111-1"></div>
+  <button class="btn" onclick="upgradeBackend()">上传并升级后端</button>
+  <div class="hint">流程：替换 <code>&lt;部署目录&gt;/cict/app.jar</code>（旧包自动备份，保留 3 份）→ 重建镜像 → 重建 cict 容器。构建约 1-3 分钟，输出见底部抽屉。</div>
+ </div>
+ <div class="card needs-app"><h2>独立升级前端</h2>
+  <div class="up">选择前端产物 zip（根目录或 dist/ 下需含 index.html）：
+   <input type="file" id="fe-file" accept=".zip"></div>
+  <button class="btn" onclick="upgradeFrontend()">上传并升级前端</button>
+  <div class="hint">同步到 <code>nginx/html</code>（bind mount 实时生效，无需重启）；完成后浏览器 Ctrl+F5 强刷。</div>
+ </div>
+ <div class="card"><h2>更新本控制台</h2>
+  <div class="hint" id="upd-state">当前版本: <b id="upd-cur"></b></div>
+  <div style="display:flex;gap:10px;margin-top:10px;flex-wrap:wrap">
+   <button class="btn" onclick="updateCheck()">检查更新（GitHub）</button>
+   <button class="btn green" id="upd-github-btn" style="display:none" onclick="updateApplyGithub()">一键更新到最新版</button>
+  </div>
+  <div class="up" style="margin-top:14px">内网/离线环境：上传新版 cict-installer.run 自更新：
+   <input type="file" id="run-file" accept=".run">
+   <button class="btn" onclick="updateApplyUpload()">上传并更新</button></div>
+  <div class="hint">更新只覆盖控制台自身文件（gui/bundle/compose 模板），不动部署目录、.env 密码与访问令牌。</div>
+ </div>
+ <div class="card"><h2>更新一台已装好的机器上的组件</h2>
+  <div class="hint">选清单里的一台，读取已装组件后再更新。Docker 会 pull 并重建该服务；直装要换版本时，回到「部署」用相同组件再装一次。</div>
+  <div class="field" style="max-width:420px"><label>机器</label><select class="machine-pick"></select></div>
+  <button class="btn" onclick="probeRemote()">读取已装组件</button>
+  <div class="manage-box" data-actions="update" style="margin-top:12px"></div>
  </div>
 </section>
 
@@ -2257,12 +2270,17 @@ async function api(path,opts={}){
 function toast(m,ok=true){const t=$('toast');t.textContent=m;t.style.background=ok?'#059669':'#dc2626';t.style.display='block';setTimeout(()=>t.style.display='none',3200)}
 const RANDOM_BYTES={MARIADB_ROOT_PASSWORD:24,MARIADB_PASSWORD:24,REDIS_PASSWORD:24,RABBITMQ_DEFAULT_PASS:24,RABBITMQ_ADMIN_PASSWORD:24,RUSTFS_ACCESS_KEY:16,RUSTFS_SECRET_KEY:32};
 function rnd(n){const a=new Uint8Array(n);crypto.getRandomValues(a);return[...a].map(b=>b.toString(16).padStart(2,'0')).join('')}
-document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{
- document.querySelectorAll('nav button').forEach(x=>x.classList.remove('active'));b.classList.add('active');
- ['overview','cfg','upgrade','status','logs','data','remote'].forEach(t=>$('tab-'+t).style.display=t===b.dataset.tab?'':'none');
- if(b.dataset.tab==='overview')loadOverview();
- if(b.dataset.tab==='status')loadServices();
- if(b.dataset.tab==='data')loadDataKinds();});
+const PAGES=['deploy','run','data','change'];
+function showTab(name){
+ if(PAGES.indexOf(name)<0) name='deploy';
+ document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('active', b.dataset.tab===name));
+ PAGES.forEach(t=>{const el=$('tab-'+t); if(el) el.style.display=t===name?'':'none';});
+ document.documentElement.dataset.page=name;
+ if(name==='run'){loadOverview();loadServices();}
+ if(name==='data')loadDataKinds();
+}
+function refreshRun(){loadOverview();loadServices();}
+document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>showTab(b.dataset.tab));
 function field(k,label,val,secret){return `<div class="field"><label>${label}</label><div class="row">
  <input id="k:${k}" type="${secret?'password':'text'}" value="${String(val).replace(/"/g,'&quot;')}" autocomplete="off">
  ${secret?`<button class="mini" onclick="fillRandom('${k}')">随机</button>`:''}</div></div>`}
@@ -2560,9 +2578,21 @@ async function loadLogs(){
 function toggleFollow(){
  if($('log-follow').checked){loadLogs();followTimer=setInterval(loadLogs,2000)}
  else if(followTimer){clearInterval(followTimer);followTimer=null}}
-let MACHINES=[{host:'',port:'22',user:'',key:'',os:'ubuntu-24.04',method:'docker',docker_mode:'online',
- profiles:{mariadb:true,rustfs:true,rabbitmq:true,app:true},
- package_dir:'',target_dir:'/data/app/cict-docker',jar:'',frontend:'',tag:''}];
+const MACHINE_KEY='cict_ops_machines';
+function defaultMachine(partial){
+ const base={host:'',port:'22',user:'',key:'',os:'ubuntu-24.04',method:'docker',docker_mode:'online',
+  profiles:{mariadb:true,rustfs:true,rabbitmq:true,app:true},
+  package_dir:'',target_dir:'/data/app/cict-docker',jar:'',frontend:'',tag:''};
+ return Object.assign(base, partial||{});
+}
+function loadStoredMachines(){
+ try{
+  const raw=JSON.parse(localStorage.getItem(MACHINE_KEY)||'');
+  if(Array.isArray(raw)&&raw.length) return raw.map(item=>defaultMachine(item));
+ }catch(e){}
+ return null;
+}
+let MACHINES=loadStoredMachines()||[defaultMachine()];
 function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
 function opt(value,label,current){return '<option value="'+value+'"'+(value===current?' selected':'')+'>'+label+'</option>'}
 function machineHtml(m){
@@ -2636,12 +2666,27 @@ function renderMachines(){
   if(rm) rm.onclick=()=>removeMachine(i);
   toggleMachine(card);
  });
- if(pick){
-  pick.innerHTML=MACHINES.map((m,i)=>'<option value="'+i+'">机器 '+(i+1)+(m.host?' '+esc(m.host):'')+'</option>').join('');
-  if(prev && [...pick.options].some(o=>o.value===prev)) pick.value=prev;
+ const picks=[...document.querySelectorAll('.machine-pick')];
+ const options=MACHINES.map((m,i)=>'<option value="'+i+'">机器 '+(i+1)+(m.host?' '+esc(m.host):'')+'</option>').join('');
+ picks.forEach(el=>{
+  const keep=el===pick?prev:el.value;
+  el.innerHTML=options;
+  if(keep && [...el.options].some(o=>o.value===keep)) el.value=keep;
+  el.onchange=()=>{document.querySelectorAll('.machine-pick').forEach(other=>{other.value=el.value;});};
+ });
+ const summary=$('fleet-summary');
+ if(summary){
+  const bits=MACHINES.map((m,i)=>{
+   const names={mariadb:'MariaDB',rustfs:'RustFS',rabbitmq:'RabbitMQ',app:'app'};
+   const comps=['mariadb','rustfs','rabbitmq','app'].filter(n=>m.profiles&&m.profiles[n]).map(n=>names[n]);
+   return '机器'+(i+1)+(m.host?' '+m.host:'')+(comps.length?'（'+comps.join('、')+'）':'');
+  });
+  summary.textContent=bits.join(' · ')+'。部署时用 hostname -I 识别 IP，密码从 /etc/cict/secrets.env 或部署目录 .env 回读到装 app 的机器，不用手填。';
  }
+ try{localStorage.setItem(MACHINE_KEY, JSON.stringify(MACHINES));}catch(e){}
 }
 function addMachine(){
+ showTab('deploy');
  MACHINES=readMachines();
  const prev=MACHINES[MACHINES.length-1]||{};
  MACHINES.push({host:'',port:'22',user:prev.user||'',key:prev.key||'',os:prev.os||'ubuntu-24.04',
@@ -2672,7 +2717,11 @@ async function runRemote(dry){
 }
 function sshFields(){
  MACHINES=readMachines();
- const pick=$('rm-manage-pick');
+ const visible=[...document.querySelectorAll('.machine-pick')].find(el=>{
+  const section=el.closest('section');
+  return section && section.style.display!=='none';
+ });
+ const pick=visible||document.querySelector('.machine-pick');
  let idx=pick?Number(pick.value):0;
  if(!Number.isInteger(idx)||idx<0||idx>=MACHINES.length) idx=0;
  const m=MACHINES[idx]||{};
@@ -2701,22 +2750,28 @@ async function runManage(action, service){
  toast(zh+' '+service+' 已发起');logFrom=0;$('joblog').textContent='';openDrawer();startPoll();
 }
 function renderManage(state){
- const box=$('rm-manage');
+ const boxes=[...document.querySelectorAll('.manage-box')];
+ if(!boxes.length) return;
  const names={mariadb:'MariaDB',redis:'Redis',rabbitmq:'RabbitMQ',rustfs:'RustFS',cict:'后端',nginx:'Nginx'};
- if(!state||!state.services||!state.services.length){box.textContent='这台机器没有检测到已安装的组件。';return}
- let html='<div class="hint">检测到 '+state.mode+'：'+state.services.map(s=>names[s]||s).join('、')+'</div>';
- state.services.forEach(svc=>{
-  if(!names[svc])return;
-  html+='<div style="margin:8px 0"><b>'+names[svc]+'</b> ';
-  ['restart','backup','export','update'].forEach(act=>{
-   const zh={restart:'重启',backup:'备份',export:'导出',update:'更新'}[act];
-   html+='<button class="btn" style="margin-right:6px" onclick="runManage(\''+act+'\',\''+svc+'\')">'+zh+'</button>';
+ boxes.forEach(box=>{
+  if(!state||!state.services||!state.services.length){box.textContent='这台机器没有检测到已安装的组件。';return}
+  const allow=(box.dataset.actions||'restart,backup,export,update').split(',');
+  let html='<div class="hint">检测到 '+state.mode+'：'+state.services.map(s=>names[s]||s).join('、')+'</div>';
+  state.services.forEach(svc=>{
+   if(!names[svc])return;
+   html+='<div style="margin:8px 0"><b>'+names[svc]+'</b> ';
+   ['restart','backup','export','update'].forEach(act=>{
+    if(allow.indexOf(act)<0)return;
+    const zh={restart:'重启',backup:'备份',export:'导出',update:'更新'}[act];
+    html+='<button class="btn" style="margin-right:6px" onclick="runManage(\''+act+'\',\''+svc+'\')">'+zh+'</button>';
+   });
+   html+='</div>';
   });
-  html+='</div>';
+  box.innerHTML=html;
  });
- box.innerHTML=html;
 }
 renderMachines();
+showTab(qs.get('page')||'deploy');
 document.documentElement.dataset.opsReady='1';
 load();
 </script></body></html>"""

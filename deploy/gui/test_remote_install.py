@@ -51,7 +51,7 @@ def plan(extra=None, **kwargs):
 class RemotePlanTest(unittest.TestCase):
     def test_page_lists_profiles_methods_and_os(self):
         page = gui.PAGE
-        self.assertIn("⑦ 下游安装", page)
+        self.assertIn("① 部署", page)
         self.assertIn("MariaDB", page)
         self.assertIn("RustFS", page)
         self.assertIn("RabbitMQ", page)
@@ -476,8 +476,14 @@ class RemoteSshTest(unittest.TestCase):
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
         with urllib.request.urlopen(base + "/", timeout=5) as resp:
             page = resp.read().decode()
-        self.assertIn("⑦ 下游安装", page)
-        self.assertIn("在下游执行安装", page)
+        self.assertIn("① 部署", page)
+        self.assertIn("按清单部署", page)
+        self.assertIn("② 运行", page)
+        self.assertIn("③ 数据", page)
+        self.assertIn("④ 变更", page)
+        self.assertIn("刷新状态", page)
+        self.assertIn("导出本机数据", page)
+        self.assertIn("应用变更", page)
         self.assertIn("在本机打直装离线包", page)
         self.assertIn("读取已装组件", page)
         self.assertIn("runManage", page)
@@ -561,7 +567,7 @@ class RemoteSshTest(unittest.TestCase):
 
 
 class PageBrowserTest(unittest.TestCase):
-    def test_headless_chrome_shows_add_machine_without_syntax_error(self):
+    def test_headless_chrome_opens_each_page_without_syntax_error(self):
         chrome = shutil.which("google-chrome") or shutil.which("google-chrome-stable")
         if chrome is None:
             self.skipTest("没有 google-chrome")
@@ -571,27 +577,44 @@ class PageBrowserTest(unittest.TestCase):
         self.addCleanup(httpd.shutdown)
         self.addCleanup(httpd.server_close)
         base = f"http://127.0.0.1:{httpd.server_address[1]}/"
-        # 页面会轮询任务状态，Chrome 写出 DOM 后仍不退出。把输出落到文件，到点结束进程。
-        dom_path = Path(tempfile.mkdtemp(prefix="cict-dom-")) / "dom.html"
-        err_path = dom_path.with_suffix(".err")
-        self.addCleanup(shutil.rmtree, dom_path.parent, True)
-        with dom_path.open("w", encoding="utf-8") as out, err_path.open("w", encoding="utf-8") as err:
-            proc = subprocess.Popen(
-                [chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
-                 "--timeout=8000", "--dump-dom", base],
-                stdout=out, stderr=err,
-            )
-            try:
-                proc.wait(timeout=12)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
-        dom = dom_path.read_text(encoding="utf-8", errors="replace")
-        err_text = err_path.read_text(encoding="utf-8", errors="replace")
-        self.assertIn("添加机器", dom)
-        self.assertIn("data-ops-ready", dom)
-        self.assertNotIn("SyntaxError", dom + err_text)
-        self.assertNotIn("Unexpected token", dom + err_text)
+        pages = {
+            "deploy": ("添加机器", "按清单部署"),
+            "run": ("刷新状态", "加载日志"),
+            "data": ("导出本机数据",),
+            "change": ("应用变更", "检查更新"),
+        }
+        # 页面会轮询任务状态，Chrome 写出 DOM 后仍不退出。
+        for name, needles in pages.items():
+            work = Path(tempfile.mkdtemp(prefix=f"cict-dom-{name}-"))
+            self.addCleanup(shutil.rmtree, work, True)
+            dom_path = work / "dom.html"
+            err_path = work / "dom.err"
+            with dom_path.open("w", encoding="utf-8") as out, err_path.open("w", encoding="utf-8") as err:
+                proc = subprocess.Popen(
+                    [chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+                     "--timeout=8000", "--dump-dom", base + "?page=" + name],
+                    stdout=out, stderr=err,
+                )
+                deadline = time.time() + 12
+                while time.time() < deadline:
+                    if proc.poll() is not None:
+                        break
+                    text = dom_path.read_text(encoding="utf-8", errors="replace") if dom_path.stat().st_size else ""
+                    if "data-ops-ready" in text and f'data-page="{name}"' in text:
+                        break
+                    time.sleep(0.2)
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            dom = dom_path.read_text(encoding="utf-8", errors="replace")
+            err_text = err_path.read_text(encoding="utf-8", errors="replace")
+            combined = dom + err_text
+            self.assertIn("data-ops-ready", dom, name)
+            self.assertIn(f'data-page="{name}"', dom, name)
+            for needle in needles:
+                self.assertIn(needle, dom, name)
+            self.assertNotIn("SyntaxError", combined, name)
+            self.assertNotIn("Unexpected token", combined, name)
 
 
 if __name__ == "__main__":
