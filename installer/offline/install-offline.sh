@@ -192,8 +192,9 @@ fail_service() {
 }
 
 write_secrets() {
-  local tmp
+  local tmp old_umask
   install -d -m 0750 /etc/cict
+  old_umask="$(umask)"
   umask 077
   tmp="$(mktemp /etc/cict/secrets.env.XXXXXX)"
   {
@@ -206,6 +207,7 @@ write_secrets() {
   } > "$tmp"
   chmod 600 "$tmp"
   mv -f "$tmp" /etc/cict/secrets.env
+  umask "$old_umask"
 }
 
 load_secrets() {
@@ -252,23 +254,39 @@ load_secrets() {
   [[ "$RABBITMQ_APP_PASSWORD" != "$RABBITMQ_ADMIN_PASSWORD" ]] || die "RabbitMQ 应用账号与管理账号不能使用相同密码"
 }
 
-install_debs() {
-  local empty list
-  empty="$(mktemp -d "$WORK/apt-parts.XXXXXX")"
-  list="$(mktemp "$WORK/sources.XXXXXX")"
-  printf 'deb [trusted=yes] file:%s ./\n' "$SCRIPT_DIR/deb-repo" > "$list"
-  local -a opts=(
+offline_apt_opts() {
+  local list="$1" empty="$2"
+  # 只使用包内 file: 源。Acquire::Languages=none 不再请求 Translation-en。
+  # APT::Sandbox::User=root：包若解压在 /root（mode 700）下，_apt 无法进入；
+  # 不修改 /root 本身的权限。
+  OFFLINE_APT_OPTS=(
     -o "Dir::Etc::sourcelist=${list}"
     -o "Dir::Etc::sourceparts=${empty}"
     -o "APT::Get::List-Cleanup=0"
     -o "APT::Install-Recommends=false"
     -o "Acquire::AllowInsecureRepositories=true"
+    -o "Acquire::Languages=none"
+    -o "APT::Sandbox::User=root"
     -o "Dpkg::Options::=--force-confdef"
     -o "Dpkg::Options::=--force-confold"
   )
+}
+
+install_debs() {
+  local empty list
+  prepare_offline_deb_repo "$SCRIPT_DIR/deb-repo" 1
+  empty="$(mktemp -d "$WORK/apt-parts.XXXXXX")"
+  list="$(mktemp "$WORK/sources.XXXXXX")"
+  printf 'deb [trusted=yes] file:%s ./\n' "$SCRIPT_DIR/deb-repo" > "$list"
+  offline_apt_opts "$list" "$empty"
   log "从离线仓库安装 deb（不访问网络源）..."
-  apt-get "${opts[@]}" update
-  apt-get "${opts[@]}" install -y --no-download "${ALL_PACKAGES[@]}"
+  apt-get "${OFFLINE_APT_OPTS[@]}" update
+  # Filename 必须是 ./xxx.deb。写成绝对路径时，apt 会拼成
+  # file:仓库目录//绝对路径，报 File not found。
+  # 不能加 --no-download。那个开关让 apt 不去 file: 仓库取 deb，
+  # dpkg 只会拿到文件名，报 Pathname to install is not absolute。
+  # 源列表里只有本地 file: 仓库，这次“下载”是本机复制。
+  apt-get "${OFFLINE_APT_OPTS[@]}" install -y "${ALL_PACKAGES[@]}"
   hash -r || true
 }
 
@@ -324,6 +342,7 @@ long_query_time=2
 innodb_ft_min_token_size=4
 ft_min_word_len=4
 EOF
+  chmod 644 /etc/mysql/mariadb.conf.d/server.cnf
 }
 
 write_apparmor() {
@@ -381,7 +400,14 @@ install_mariadb() {
   local target="/data/db/mysql" initialized=0 line mode dir
   if [[ -d "$target/mysql" ]]; then
     initialized=1
-    systemctl start mariadb
+    # 先前若在 umask 077 下写出 server.cnf，mysql 用户读不到，服务会退回
+    # /var/lib/mysql。先放开读权限再重启，再核对实际参数。
+    if [[ -f /etc/mysql/mariadb.conf.d/server.cnf ]]; then
+      chmod 644 /etc/mysql/mariadb.conf.d/server.cnf
+      systemctl restart mariadb
+    else
+      systemctl start mariadb
+    fi
     wait_mariadb
     line="$(mariadb --protocol=socket -Nse 'SELECT @@lower_case_table_names, @@datadir;')"
     mode="${line%%[[:space:]]*}"
@@ -427,7 +453,9 @@ compile_redis() {
   src="$WORK/redis-src"
   rm -rf "$src"
   mkdir -p "$src"
-  tar -xzf "$archive" -C "$src" --no-absolute-names
+  # 不传 --no-absolute-names。Ubuntu 22.04/24.04 的 tar 都不认识这个参数，
+  # 默认已经去掉成员名开头的 /，官方源码包也是相对路径。
+  tar -xzf "$archive" -C "$src"
   [[ -d "$src/redis-${REDIS_VERSION}" ]] || die "Redis 源码目录不存在"
   log "编译 Redis ${REDIS_VERSION}..."
   make -C "$src/redis-${REDIS_VERSION}" -j "$JOBS" USE_SYSTEMD=yes
@@ -533,6 +561,8 @@ listeners.tcp.default = 127.0.0.1:5672
 management.tcp.ip = 127.0.0.1
 management.tcp.port = 15672
 EOF
+  chown root:rabbitmq /etc/rabbitmq/rabbitmq.conf
+  chmod 644 /etc/rabbitmq/rabbitmq.conf
   systemctl restart rabbitmq-server || fail_service rabbitmq-server
   wait_rabbit
   log "RabbitMQ 已就绪"
@@ -562,7 +592,7 @@ compile_nginx() {
   src="$WORK/nginx-src"
   rm -rf "$src"
   mkdir -p "$src"
-  tar -xzf "$archive" -C "$src" --no-absolute-names
+  tar -xzf "$archive" -C "$src"
   [[ -d "$src/nginx-${NGINX_VERSION}" ]] || die "Nginx 源码目录不存在"
   log "编译 Nginx ${NGINX_VERSION}..."
   (
@@ -978,7 +1008,11 @@ preflight() {
   [[ -f "$SCRIPT_DIR/sources/redis/redis-${REDIS_VERSION}.tar.gz" ]] || die "缺少 Redis 源码包"
   [[ -f "$SCRIPT_DIR/sources/nginx/nginx-${NGINX_VERSION}.tar.gz" ]] || die "缺少 Nginx 源码包"
   log "校验离线包..."
-  ( cd "$SCRIPT_DIR" && sha256sum -c manifest.sha256 ) || die "离线包校验失败"
+  # Packages 与 Packages.gz 会在安装时把 Filename 收成 ./文件名，不参与重复校验。
+  (
+    cd "$SCRIPT_DIR"
+    grep -Ev '[[:space:]]\./deb-repo/Packages(\.gz)?$' manifest.sha256 | sha256sum -c -
+  ) || die "离线包校验失败"
   install -d /data /data/app
   local avail_kb avail_gb
   avail_kb="$(df -Pk /data | awk 'NR==2 {print $4}')"
@@ -1061,6 +1095,31 @@ PY
   unzip -q "$tmp/good.zip" -d "$unpacked"
   [[ "$(frontend_root "$unpacked")" == "$unpacked/dist" ]] || die "前端目录识别失败"
   rm -rf "$tmp" "$unpacked"
+
+  # shellcheck disable=SC1091
+  source "$SCRIPT_DIR/packages.sh"
+  local repo mode joined
+  repo="$(mktemp -d)"
+  printf 'Package: dummy\nVersion: 1\nFilename: ./dummy.deb\nSize: 0\n' | gzip -c > "$repo/Packages.gz"
+  prepare_offline_deb_repo "$repo" 1
+  [[ -f "$repo/Packages" ]] || die "只有 Packages.gz 时未生成 Packages"
+  mode="$(stat -c '%a' "$repo/Packages")"
+  [[ "$mode" == "644" ]] || die "Packages 权限是 ${mode}，应为 644"
+  grep -qx "Filename: ./dummy.deb" "$repo/Packages" || die "相对 Filename 被改坏: $(cat "$repo/Packages")"
+  gzip -dc "$repo/Packages.gz" | grep -qx "Filename: ./dummy.deb" || die "Packages.gz 的 Filename 不是相对路径"
+  printf 'Package: dummy2\nFilename: other.deb\n' | gzip -c > "$repo/Packages.gz"
+  prepare_offline_deb_repo "$repo" 1
+  grep -qx "Filename: ./other.deb" "$repo/Packages" || die "未给 Filename 补上 ./"
+  printf 'Package: dummy3\nFilename: /already/abs.deb\n' | gzip -c > "$repo/Packages.gz"
+  prepare_offline_deb_repo "$repo" 1
+  grep -qx "Filename: ./abs.deb" "$repo/Packages" || die "绝对路径 Filename 未收成 ./文件名: $(cat "$repo/Packages")"
+  gzip -dc "$repo/Packages.gz" | grep -qx "Filename: ./abs.deb" || die "Packages.gz 仍保留绝对路径"
+  offline_apt_opts /tmp/cict-sources.list /tmp/cict-empty
+  joined=" ${OFFLINE_APT_OPTS[*]} "
+  [[ "$joined" == *"Acquire::Languages=none"* ]] || die "未关闭 apt 翻译索引"
+  [[ "$joined" == *"APT::Sandbox::User=root"* ]] || die "未把 apt 沙箱用户设为 root"
+  [[ "$joined" == *"Dir::Etc::sourcelist=/tmp/cict-sources.list"* ]] || die "apt 源未限制在本地清单"
+  rm -rf "$repo"
   log "自测通过"
 }
 
