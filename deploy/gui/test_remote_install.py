@@ -67,9 +67,8 @@ class RemotePlanTest(unittest.TestCase):
 
     def test_rejects_mismatched_os_and_method(self):
         cases = [
-            ("rocky", "direct-offline", "没有直装离线包"),
-            ("rocky", "direct-online", "apt/dnf"),
-            ("ubuntu-22.04", "direct-online", "没有在线直装"),
+            ("rocky", "direct-offline", "都走 Docker"),
+            ("rocky", "direct-online", "都走 Docker"),
         ]
         for os_id, method, needle in cases:
             result = plan(os=os_id, method=method, profiles=["mariadb"])
@@ -133,6 +132,70 @@ class RemotePlanTest(unittest.TestCase):
         self.assertNotIn("install-offline-2204.sh", result["command"])
         self.assertIn("--db-host 10.1.0.2", result["command"])
         self.assertIn("--rustfs-upstream http://10.1.0.4:9000", result["command"])
+
+    def test_ubuntu_2204_online_uses_jammy_like_2404(self):
+        result = plan(os="ubuntu-22.04", method="direct-online", profiles=["mariadb", "app"],
+                      db_host="10.2.0.2", db_port="3306", mq_host="10.2.0.3", mq_port="5672",
+                      rustfs_upstream="http://10.2.0.4:9000")
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertIn("run-online-direct.py", result["command"])
+        self.assertIn("--expect-os 22.04", result["command"])
+        self.assertIn("--profiles mariadb,app", result["command"])
+        self.assertIn("--db-host 10.2.0.2", result["command"])
+        noble = plan(os="ubuntu-24.04", method="direct-online", profiles=["mariadb"])
+        self.assertTrue(noble["ok"], noble.get("error"))
+        self.assertIn("--expect-os 24.04", noble["command"])
+        self.assertEqual(engine.ubuntu_codename("22.04"), "jammy")
+        self.assertEqual(engine.ubuntu_codename("24.04"), "noble")
+        jammy = engine.mariadb_repo_line("jammy") + engine.rabbitmq_repo_lines("jammy")
+        self.assertIn("jammy", jammy)
+        self.assertNotIn("noble", jammy)
+        self.assertIn("deb.mariadb.org/11.4/ubuntu jammy", jammy)
+
+    def test_offline_pack_plan_and_rocky_refusal(self):
+        build = DEPLOY.parent / "installer" / "offline" / "build-offline.sh"
+        packed = remote.plan_offline_build({"os": "ubuntu-22.04", "tag": "t1", "plan_only": True}, build)
+        self.assertTrue(packed["ok"], packed.get("error"))
+        self.assertEqual(packed["codename"], "jammy")
+        self.assertEqual(packed["install_script"], "install-offline-2204.sh")
+        self.assertIn("--suite 22.04", packed["command"])
+        self.assertIn("--plan", packed["command"])
+        noble = remote.plan_offline_build({"os": "ubuntu-24.04", "plan_only": True}, build)
+        self.assertEqual(noble["codename"], "noble")
+        self.assertEqual(noble["install_script"], "install-offline-2404.sh")
+        denied = remote.plan_offline_build({"os": "rocky", "plan_only": True}, build)
+        self.assertFalse(denied["ok"])
+        self.assertIn("都走 Docker", denied["error"])
+        proc = subprocess.run(["bash", str(build), "--plan", "--suite", "22.04", "--tag", "t1"],
+                              check=False, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("codename=jammy", proc.stdout)
+        self.assertIn("install_script=install-offline-2204.sh", proc.stdout)
+        proc = subprocess.run(["bash", str(build), "--plan", "--suite", "24.04"],
+                              check=False, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("codename=noble", proc.stdout)
+
+    def test_remote_manage_commands_follow_installed_service(self):
+        common = {"host": "10.0.0.8", "port": "22", "user": "ubuntu", "key_path": "/tmp/cict-test-key"}
+        restart = remote.plan_remote_manage({**common, "action": "restart", "service": "mariadb"})
+        self.assertTrue(restart["ok"], restart.get("error"))
+        self.assertIn("systemctl restart mariadb", restart["script"])
+        self.assertIn('docker compose --project-directory "$TARGET_DIR" restart mariadb', restart["script"])
+        self.assertIn("没有安装 mariadb", restart["script"])
+        self.assertNotIn(KEY_SENTINEL, restart["script"])
+        update = remote.plan_remote_manage({**common, "action": "update", "service": "redis"})
+        self.assertIn('docker compose --project-directory "$TARGET_DIR" pull redis', update["script"])
+        self.assertIn('up -d redis', update["script"])
+        backup = remote.plan_remote_manage({**common, "action": "backup", "service": "rabbitmq"})
+        self.assertIn("CICT_BACKUP_PATH=", backup["script"])
+        self.assertIn("var/lib/rabbitmq", backup["script"])
+        exported = remote.plan_remote_manage({**common, "action": "export", "service": "rustfs"})
+        self.assertIn("data/rustfs0", exported["script"])
+        unknown = remote.plan_remote_manage({**common, "action": "restart", "service": "postgres"})
+        self.assertFalse(unknown["ok"])
+        proc = subprocess.run(["bash", "-n"], input=restart["script"], check=False, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_ubuntu_2404_online_direct_filters_tasks(self):
         result = plan(
@@ -238,6 +301,9 @@ class RemoteSshTest(unittest.TestCase):
             page = resp.read().decode()
         self.assertIn("⑦ 下游安装", page)
         self.assertIn("在下游执行安装", page)
+        self.assertIn("在本机打直装离线包", page)
+        self.assertIn("读取已装组件", page)
+        self.assertIn("runManage", page)
 
         denied = json.dumps({
             "os": "rocky", "method": "direct-offline", "profiles": ["mariadb"],
@@ -250,7 +316,7 @@ class RemoteSshTest(unittest.TestCase):
         with urllib.request.urlopen(request, timeout=5) as resp:
             body = json.loads(resp.read().decode())
         self.assertFalse(body["ok"])
-        self.assertIn("没有直装离线包", body["error"])
+        self.assertIn("都走 Docker", body["error"])
 
         accepted = json.dumps({
             "os": "ubuntu-24.04", "method": "docker", "profiles": ["mariadb"],

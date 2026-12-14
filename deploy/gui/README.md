@@ -38,9 +38,11 @@ ssh -L 8788:127.0.0.1:8788 <用户>@<服务器IP>
 5. **⑤ 日志**：按服务查看 `docker logs --tail`（≤2000 行），支持每 2 秒跟随刷新
 6. **⑥ 数据**：分别导出、导入四类持久化数据。MariaDB 为 `mariadb-dump` 全库（导入按 `DROP DATABASE` 覆盖同名库）；Redis / RabbitMQ 在停服务后打包 `data/redis`、`data/rabbitmq`，导入整目录替换（Redis 含 AOF）；RustFS 只通过 S3 API 读写存储桶 `pike`（与安装器和 `pike.file.s3.bucket` 一致），导入覆盖同名对象并删除备份中没有的对象。每种数据的覆盖范围写在页面上，导入前再次确认
 
-7. **⑦ 下游安装**：用 SSH 私钥连到另一台机器，勾选 mariadb、rustfs、rabbitmq、app（app 含 Redis、后端、Nginx）后执行安装。安装方式为离线直装、在线直装或 Docker。系统为 Ubuntu 22.04、Ubuntu 24.04 或 Rocky。Rocky 只接受 Docker。Ubuntu 22.04 没有在线直装。装 app 的那台填写数据库、MQ 和 RustFS 地址。私钥填本机文件路径，不写入仓库。
+7. **⑦ 下游安装**：用 SSH 私钥连到另一台机器，勾选 mariadb、rustfs、rabbitmq、app（app 含 Redis、后端、Nginx）后执行安装。Ubuntu 22.04 和 24.04 都可以在线直装、离线直装或 Docker。Rocky 没有直装包，在线和离线都走 Docker。装 app 的那台填写数据库、MQ 和 RustFS 地址。同一页可以在运维机上打 22.04 / 24.04 直装离线包，也可以读取下游实际装了的组件，做重启、备份、导出、更新。私钥填本机文件路径，不写入仓库。本机「数据」页的导出导入仍然只处理本机。
 
-离线直装不重打发布包。22.04 用 [direct-offline-22045-20261212](https://github.com/zhiyong-zhu/deployment/releases/tag/direct-offline-22045-20261212) 的 tar，安装脚本用发布页上的 `install-offline-2204.sh`。24.04 用 [direct-offline-20261211](https://github.com/zhiyong-zhu/deployment/releases/tag/direct-offline-20261211) 的 tar，安装脚本用已修好的 24.04 `install-offline.sh`（与 22.04 脚本分开，不并进只认 24.04 的那份）。下游上先解压对应的包，页面里填解压目录。
+同一页的「在本机打直装离线包」可以在运维机上打 Ubuntu 22.04 或 24.04 的包（临时 apt 目录，不改本机软件源）。也可以继续用已发布的包：22.04 是 [direct-offline-22045-20261212](https://github.com/zhiyong-zhu/deployment/releases/tag/direct-offline-22045-20261212)，安装脚本是 `install-offline-2204.sh`；24.04 是 [direct-offline-20261211](https://github.com/zhiyong-zhu/deployment/releases/tag/direct-offline-20261211)，安装脚本是修好的 24.04 `install-offline.sh`。两份脚本分开，不并进只认 24.04 的那份。下游解压后，在安装表单里填解压目录。
+
+管理已装服务：先填好 SSH，点「读取已装组件」。每个实际装上的组件旁边有「重启」「备份」「导出」「更新」。Docker 的更新会 pull 并重建该服务；直装换版本请再用相同组件执行一次安装。备份留在下游 `/var/backups/cict/`，导出再取回运维机。
 
 使用顺序：填主机、端口、用户、私钥路径、系统和安装方式，勾选组件；若包含 app，再填三个地址；点「查看将执行的命令」确认，再点「在下游执行安装」。输出在底部任务抽屉。
 

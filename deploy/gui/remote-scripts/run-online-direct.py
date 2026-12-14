@@ -28,9 +28,15 @@ def main():
     parser.add_argument("--server-name", default="cict-server")
     parser.add_argument("--app-jar", default="")
     parser.add_argument("--frontend", default="")
+    parser.add_argument("--expect-os", default="", help="22.04 或 24.04，须与这台机器一致")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     profiles = args.profiles.strip()
+    if args.expect_os and not args.dry_run:
+        release = Path("/etc/os-release").read_text(encoding="utf-8") if Path("/etc/os-release").is_file() else ""
+        if f'VERSION_ID="{args.expect_os}"' not in release and f"VERSION_ID={args.expect_os}" not in release:
+            print(f"这台机器不是 Ubuntu {args.expect_os}，已停止在线直装。", file=sys.stderr)
+            return 1
     if args.dry_run:
         print(f"组件: {profiles}")
         print(

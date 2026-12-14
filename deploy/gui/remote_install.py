@@ -22,12 +22,25 @@ METHOD_LABELS = {
     "direct-online": "在线直装",
     "docker": "Docker",
 }
-# 没有现成安装器的组合直接拒绝，不为 Rocky 新写 apt/dnf。
+# Rocky 没有直装包。在线和离线都走 Docker，不为它新写 dnf。
 REJECTED = {
-    ("rocky", "direct-offline"): "Rocky 没有直装离线包，只支持 Docker",
-    ("rocky", "direct-online"): "Rocky 不走 apt/dnf 直装，只支持 Docker",
-    ("ubuntu-22.04", "direct-online"): "Ubuntu 22.04 没有在线直装，请用已发布的离线包或 Docker",
+    ("rocky", "direct-offline"): "Rocky 没有直装包，在线和离线都走 Docker",
+    ("rocky", "direct-online"): "Rocky 没有直装包，在线和离线都走 Docker",
 }
+EXPECT_OS = {"ubuntu-22.04": "22.04", "ubuntu-24.04": "24.04"}
+BUILD_SUITES = {
+    "ubuntu-22.04": ("22.04", "jammy", "install-offline-2204.sh"),
+    "ubuntu-24.04": ("24.04", "noble", "install-offline-2404.sh"),
+}
+MANAGE_SERVICES = {
+    "mariadb": {"unit": "mariadb", "compose": "mariadb", "kind": "mariadb"},
+    "redis": {"unit": "redis", "compose": "redis", "kind": "redis"},
+    "rabbitmq": {"unit": "rabbitmq-server", "compose": "rabbitmq", "kind": "rabbitmq"},
+    "rustfs": {"unit": "rustfs", "compose": "rustfs", "kind": "rustfs"},
+    "cict": {"unit": "cict", "compose": "cict", "kind": ""},
+    "nginx": {"unit": "nginx", "compose": "nginx", "kind": ""},
+}
+MANAGE_ACTIONS = ("probe", "restart", "backup", "export", "update")
 RELEASES = {
     "ubuntu-22.04": {
         "script": "install-offline-2204.sh",
@@ -61,9 +74,8 @@ _TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 def rejection_notes():
     return [
-        "Rocky 加离线直装：拒绝。Rocky 没有直装离线包。",
-        "Rocky 加在线直装：拒绝。不为 Rocky 新写 apt/dnf，只走 Docker。",
-        "Ubuntu 22.04 加在线直装：拒绝。在线直装只认 Ubuntu 24.04，22.04 用已发布的离线包或 Docker。",
+        "Rocky 加离线直装：拒绝。没有直装包，在线和离线都走 Docker。",
+        "Rocky 加在线直装：拒绝。不为 Rocky 新写 dnf。",
     ]
 
 
@@ -129,17 +141,20 @@ def _remote_script(payload_b64, syntax_lines, command_lines, preview):
     syntax = "\n".join(syntax_lines)
     invoke = "\n".join(command_lines)
     quoted_preview = shlex.quote(preview)
+    extract = ""
+    if payload_b64:
+        extract = f"""WORKDIR="$(mktemp -d /tmp/cict-remote.XXXXXX)"
+base64 -d <<'B64' | tar -xzf - -C "$WORKDIR"
+{payload_b64}
+B64
+cd "$WORKDIR"
+"""
     return f"""if [[ "$(id -u)" -ne 0 && "${{CICT_REMOTE_DRY_RUN:-0}}" != 1 ]]; then
   exec sudo -n env CICT_REMOTE_DRY_RUN=0 bash -s
 fi
 set -euo pipefail
 DRY="${{CICT_REMOTE_DRY_RUN:-0}}"
-WORKDIR="$(mktemp -d /tmp/cict-remote.XXXXXX)"
-base64 -d <<'B64' | tar -xzf - -C "$WORKDIR"
-{payload_b64}
-B64
-cd "$WORKDIR"
-if [[ "$DRY" == 1 ]]; then
+{extract}if [[ "$DRY" == 1 ]]; then
 {syntax}
   printf '%s\\n' {quoted_preview}
   exit 0
@@ -229,19 +244,38 @@ def plan(payload, deploy_dir, scripts_dir, engine_path):
             target_dir, err = _abs_path(payload.get("target_dir") or "/data/app/cict-docker", "部署目录")
             if err:
                 return _err(err)
+            docker_mode = str(payload.get("docker_mode") or "online").strip()
+            if docker_mode not in ("online", "offline"):
+                return _err("Docker 请选择在线拉取或离线包")
             if app_jar and not tag:
                 return _err("Docker 安装提供 JAR 时要填写版本号")
-            pairs = [(_rel, _need(deploy_dir / _rel, _rel)) for _rel in DOCKER_RELATIVE]
-            for name in ("direct-profiles.sh", "install-offline-2204.sh", "install-offline-2404.sh", "run-online-direct.py"):
-                pairs.append((f"gui/remote-scripts/{name}", _need(scripts_dir / name, name)))
-            argv = [
-                "bash", "$WORKDIR/bundle/install.sh", "--online",
-                "--target-dir", target_dir, "--profiles", profile_text,
-            ]
-            preview_argv = [
-                "sudo", "bash", "bundle/install.sh", "--online",
-                "--target-dir", target_dir, "--profiles", profile_text,
-            ]
+            if docker_mode == "offline":
+                package_dir, err = _abs_path(payload.get("package_dir"), "Docker 离线包解压目录")
+                if err:
+                    return _err(err)
+                pairs = []
+                argv = [
+                    "bash", f"{package_dir}/install.sh",
+                    "--target-dir", target_dir, "--profiles", profile_text,
+                ]
+                preview_argv = [
+                    "sudo", "bash", f"{package_dir}/install.sh",
+                    "--target-dir", target_dir, "--profiles", profile_text,
+                ]
+                syntax = []
+            else:
+                pairs = [(_rel, _need(deploy_dir / _rel, _rel)) for _rel in DOCKER_RELATIVE]
+                for name in ("direct-profiles.sh", "install-offline-2204.sh", "install-offline-2404.sh", "run-online-direct.py"):
+                    pairs.append((f"gui/remote-scripts/{name}", _need(scripts_dir / name, name)))
+                argv = [
+                    "bash", "$WORKDIR/bundle/install.sh", "--online",
+                    "--target-dir", target_dir, "--profiles", profile_text,
+                ]
+                preview_argv = [
+                    "sudo", "bash", "bundle/install.sh", "--online",
+                    "--target-dir", target_dir, "--profiles", profile_text,
+                ]
+                syntax = ['  bash -n "$WORKDIR/bundle/install.sh"']
             argv.extend(address_args)
             preview_argv.extend(address_args)
             if "rabbitmq" in profiles:
@@ -253,7 +287,6 @@ def plan(payload, deploy_dir, scripts_dir, engine_path):
             if frontend:
                 argv.extend(["--frontend", frontend])
                 preview_argv.extend(["--frontend", frontend])
-            syntax = ['  bash -n "$WORKDIR/bundle/install.sh"']
             invoke = [" ".join(_quote_remote(argv))]
         elif method == "direct-offline":
             package_dir, err = _abs_path(payload.get("package_dir"), "离线包解压目录")
@@ -299,8 +332,15 @@ def plan(payload, deploy_dir, scripts_dir, engine_path):
                 ("run-online-direct.py", _need(scripts_dir / "run-online-direct.py", "run-online-direct.py")),
                 ("installer_engine.py", _need(Path(engine_path), "installer_engine.py")),
             ]
-            argv = ["python3", "$WORKDIR/run-online-direct.py", "--profiles", profile_text]
-            preview_argv = ["sudo", "python3", "run-online-direct.py", "--profiles", profile_text]
+            expect_os = EXPECT_OS[os_id]
+            argv = [
+                "python3", "$WORKDIR/run-online-direct.py",
+                "--expect-os", expect_os, "--profiles", profile_text,
+            ]
+            preview_argv = [
+                "sudo", "python3", "run-online-direct.py",
+                "--expect-os", expect_os, "--profiles", profile_text,
+            ]
             if "app" in profiles:
                 argv.extend(address_args)
                 preview_argv.extend(address_args)
@@ -313,7 +353,7 @@ def plan(payload, deploy_dir, scripts_dir, engine_path):
         return _err(str(exc))
 
     preview = " ".join(shlex.quote(part) if _needs_quote(part) else part for part in preview_argv)
-    script = _remote_script(_pack(pairs), syntax, invoke, preview)
+    script = _remote_script(_pack(pairs) if pairs else "", syntax, invoke, preview)
     summary = f"{OS_LABELS[os_id]} / {METHOD_LABELS[method]} / {profile_text}"
     return {
         "ok": True,
@@ -361,6 +401,219 @@ def ssh_argv(host, port, user, key_path, dry_run=False, ssh_bin="ssh"):
         "-o", "ConnectTimeout=20",
         f"{user}@{host}",
         *remote,
+    ]
+
+
+def plan_offline_build(payload, build_script):
+    """运维机上打 Ubuntu 22.04 或 24.04 的直装离线包。Rocky 拒绝。"""
+    os_id = str(payload.get("os") or "").strip()
+    if os_id == "rocky":
+        return _err("Rocky 没有直装包，在线和离线都走 Docker，不能在运维机上打直装离线包")
+    if os_id not in BUILD_SUITES:
+        return _err("离线包只为 Ubuntu 22.04 和 24.04 在运维机上打包")
+    suite, codename, script_name = BUILD_SUITES[os_id]
+    tag = str(payload.get("tag") or "").strip() or "manual"
+    if not _TAG_RE.match(tag):
+        return _err("版本号只能包含字母、数字、点、下划线和连字符")
+    script_path = str(build_script)
+    argv = ["bash", script_path, "--suite", suite, "--tag", tag]
+    if _as_bool(payload.get("plan_only", True)):
+        argv.append("--plan")
+    preview = "sudo " + " ".join(shlex.quote(part) if _needs_quote(part) else part for part in argv[1:])
+    return {
+        "ok": True,
+        "argv": argv,
+        "command": preview,
+        "suite": suite,
+        "codename": codename,
+        "install_script": script_name,
+        "plan_only": _as_bool(payload.get("plan_only", True)),
+    }
+
+
+def _manage_body(service, action, target_dir):
+    meta = MANAGE_SERVICES[service]
+    unit = meta["unit"]
+    compose = meta["compose"]
+    target = target_dir
+    return f"""
+detect_installed() {{
+  MODE=none
+  HAVE=""
+  TARGET_DIR={shlex.quote(target)}
+  if [[ -f "$TARGET_DIR/docker-compose.yml" ]] && command -v docker >/dev/null 2>&1; then
+    MODE=docker
+    raw="$(grep -E '^COMPOSE_PROFILES=' "$TARGET_DIR/.env" 2>/dev/null | head -1 | cut -d= -f2- || true)"
+    [[ -n "$raw" ]] || raw="mariadb,rustfs,rabbitmq,app"
+    case ",$raw," in *,mariadb,*) HAVE="$HAVE mariadb" ;; esac
+    case ",$raw," in *,rustfs,*) HAVE="$HAVE rustfs" ;; esac
+    case ",$raw," in *,rabbitmq,*) HAVE="$HAVE rabbitmq" ;; esac
+    case ",$raw," in *,app,*) HAVE="$HAVE redis cict nginx" ;; esac
+  else
+    enabled() {{
+      local st
+      st="$(systemctl is-enabled "$1" 2>/dev/null || true)"
+      [[ "$st" == enabled || "$st" == static || "$st" == indirect ]]
+    }}
+    enabled mariadb && HAVE="$HAVE mariadb"
+    enabled redis && HAVE="$HAVE redis"
+    enabled rabbitmq-server && HAVE="$HAVE rabbitmq"
+    enabled rustfs && HAVE="$HAVE rustfs"
+    enabled cict && HAVE="$HAVE cict"
+    enabled nginx && HAVE="$HAVE nginx"
+    [[ -n "${{HAVE}}" ]] && MODE=direct
+  fi
+}}
+has_service() {{ [[ " $HAVE " == *" $1 "* ]]; }}
+json_state() {{
+  python3 - "$MODE" "$HAVE" <<'PY'
+import json, sys
+mode, have = sys.argv[1], sys.argv[2]
+services = [part for part in have.split() if part]
+print("CICT_REMOTE_STATE " + json.dumps({{"mode": mode, "services": services}}, ensure_ascii=False))
+PY
+}}
+detect_installed
+if [[ "{action}" == probe ]]; then
+  json_state
+  exit 0
+fi
+has_service {shlex.quote(service)} || {{ echo "这台机器没有安装 {service}，不能{action}"; json_state; exit 1; }}
+install -d -m 0700 /var/backups/cict
+STAMP="$(date +%Y%m%d%H%M%S)"
+OUT="/var/backups/cict/cict-{service}-$STAMP.tar.gz"
+if [[ "$MODE" == docker ]]; then
+  case "{action}" in
+    restart)
+      docker compose --project-directory "$TARGET_DIR" restart {compose}
+      ;;
+    update)
+      docker compose --project-directory "$TARGET_DIR" pull {compose}
+      docker compose --project-directory "$TARGET_DIR" up -d {compose}
+      ;;
+    backup|export)
+      case "{service}" in
+        mariadb)
+          (
+            set -a
+            # shellcheck disable=SC1091
+            . "$TARGET_DIR/.env"
+            set +a
+            docker compose --project-directory "$TARGET_DIR" exec -T mariadb \\
+              sh -c 'mariadb-dump -uroot -p"$MARIADB_ROOT_PASSWORD" --all-databases --single-transaction --routines --events --triggers --add-drop-database --default-character-set=utf8mb4'
+          ) > "/var/backups/cict/dump-$STAMP.sql"
+          tar -C /var/backups/cict -czf "$OUT" "dump-$STAMP.sql"
+          rm -f "/var/backups/cict/dump-$STAMP.sql"
+          ;;
+        *)
+          if [[ -d "$TARGET_DIR/data/{compose}" ]]; then
+            tar -C "$TARGET_DIR/data" -czf "$OUT" "{compose}"
+          elif [[ -d "$TARGET_DIR/{compose}" ]]; then
+            tar -C "$TARGET_DIR" -czf "$OUT" "{compose}"
+          else
+            echo "没有找到 {service} 的数据目录"
+            exit 1
+          fi
+          ;;
+      esac
+      echo "CICT_BACKUP_PATH=$OUT"
+      ;;
+  esac
+else
+  case "{action}" in
+    restart)
+      systemctl restart {unit}
+      ;;
+    update)
+      echo "当前已装版本:"
+      dpkg-query -W mariadb-server rabbitmq-server openjdk-17-jdk-headless 2>/dev/null || true
+      systemctl restart {unit}
+      echo "直装软件包要换版本时，请在「下游安装」用相同组件再执行一次安装。"
+      ;;
+    backup|export)
+      case "{service}" in
+        mariadb)
+          mariadb-dump --all-databases --single-transaction --routines --events --triggers --add-drop-database --default-character-set=utf8mb4 \\
+            > "/var/backups/cict/dump-$STAMP.sql"
+          tar -C /var/backups/cict -czf "$OUT" "dump-$STAMP.sql"
+          rm -f "/var/backups/cict/dump-$STAMP.sql"
+          ;;
+        redis) tar -czf "$OUT" -C / var/lib/redis 2>/dev/null || tar -czf "$OUT" -C / data/app/redis ;;
+        rabbitmq) tar -czf "$OUT" -C / var/lib/rabbitmq ;;
+        rustfs) tar -czf "$OUT" -C / data/rustfs0 ;;
+        cict) tar -czf "$OUT" -C / data/app/cict ;;
+        nginx) tar -czf "$OUT" -C / data/app/nginx ;;
+      esac
+      echo "CICT_BACKUP_PATH=$OUT"
+      ;;
+  esac
+fi
+echo "已完成 {action} {service}（$MODE）"
+"""
+
+
+def plan_remote_manage(payload):
+    """对下游实际装上的组件做重启、备份、导出或更新。"""
+    action = str(payload.get("action") or "").strip()
+    if action not in MANAGE_ACTIONS:
+        return _err("请选择读取组件、重启、备份、导出或更新")
+    service = str(payload.get("service") or "").strip()
+    if action != "probe" and service not in MANAGE_SERVICES:
+        return _err("只能管理已安装的 mariadb、redis、rabbitmq、rustfs、后端或 Nginx")
+    host, err = _host(payload.get("host"), "主机")
+    if err:
+        return _err(err)
+    port, err = _port(payload.get("port") or "22", "SSH 端口")
+    if err:
+        return _err(err)
+    user = str(payload.get("user") or "").strip()
+    if not _USER_RE.match(user):
+        return _err("用户名只能包含字母、数字、下划线和连字符")
+    key_path = str(payload.get("key_path") or "").strip()
+    if not key_path.startswith("/") or "\n" in key_path or "\r" in key_path:
+        return _err("私钥要填这台运维机上的绝对路径，不要把密钥内容贴进页面或写进仓库")
+    target_dir, err = _abs_path(payload.get("target_dir") or "/data/app/cict-docker", "部署目录")
+    if err:
+        return _err(err)
+    if action == "probe":
+        preview = "读取这台机器实际安装的组件"
+        body = _manage_body("mariadb", "probe", target_dir)
+    else:
+        meta = MANAGE_SERVICES[service]
+        labels = {"restart": "重启", "backup": "备份", "export": "导出", "update": "更新"}
+        preview = (
+            f"{labels[action]} {service}。"
+            f" Docker: docker compose --project-directory {target_dir} {action if action != 'restart' else 'restart'} {meta['compose']}。"
+            f" 直装: systemctl restart {meta['unit']}。"
+            "未安装该组件则拒绝。"
+        )
+        body = _manage_body(service, action, target_dir)
+    script = _remote_script("", [], [body], preview)
+    return {
+        "ok": True,
+        "summary": preview,
+        "command": preview,
+        "script": script,
+        "host": host,
+        "port": port,
+        "user": user,
+        "key_path": key_path,
+        "dry_run": _as_bool(payload.get("dry_run")),
+        "action": action,
+        "service": service,
+    }
+
+
+def scp_argv(host, port, user, key_path, remote_path, local_path, ssh_bin="ssh"):
+    scp = "scp" if ssh_bin == "ssh" else ssh_bin
+    return [
+        scp, "-i", str(key_path), "-P", str(port),
+        "-o", "BatchMode=yes",
+        "-o", "IdentitiesOnly=yes",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "UserKnownHostsFile=/tmp/cict-ops-known-hosts",
+        f"{user}@{host}:{remote_path}",
+        str(local_path),
     ]
 
 

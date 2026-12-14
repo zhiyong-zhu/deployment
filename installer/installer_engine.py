@@ -302,10 +302,8 @@ def _packages_for_profiles(selected: set[str] | None) -> list[str]:
 def task_preflight(context: InstallContext, task_id: str) -> None:
     context.progress(task_id, 10, "检查操作系统")
     if platform.system() != "Linux" or not Path("/etc/os-release").exists():
-        raise InstallError("真实安装仅支持 Ubuntu 24.04 Linux")
-    release = parse_os_release()
-    if release.get("ID") != "ubuntu" or release.get("VERSION_ID") != "24.04":
-        raise InstallError(f"需要 Ubuntu 24.04，当前为 {release.get('PRETTY_NAME', 'unknown')}")
+        raise InstallError("真实安装仅支持 Ubuntu 22.04 或 24.04")
+    release, _codename = require_ubuntu()
     if os.geteuid() != 0:
         raise InstallError("真实安装器必须使用 sudo/root 启动")
     architecture = run_simple(["dpkg", "--print-architecture"])
@@ -357,9 +355,10 @@ def task_repositories(context: InstallContext, task_id: str) -> None:
             task_id,
             ["gpg", "--batch", "--yes", "--dearmor", "--output", "/etc/apt/keyrings/mariadb-keyring.gpg", str(mariadb_key)],
         )
+        _release, codename = require_ubuntu()
         write_file(
             Path("/etc/apt/sources.list.d/mariadb.list"),
-            "deb [arch=amd64 signed-by=/etc/apt/keyrings/mariadb-keyring.gpg] https://deb.mariadb.org/11.4/ubuntu noble main\n",
+            mariadb_repo_line(codename),
         )
     if not want_mq:
         context.progress(task_id, 100, "软件源配置完成")
@@ -377,13 +376,10 @@ def task_repositories(context: InstallContext, task_id: str) -> None:
         task_id,
         ["gpg", "--batch", "--yes", "--dearmor", "--output", "/usr/share/keyrings/com.rabbitmq.team.gpg", str(rabbit_key)],
     )
+    _release, codename = require_ubuntu()
     write_file(
         Path("/etc/apt/sources.list.d/rabbitmq.list"),
-        """deb [arch=amd64 signed-by=/usr/share/keyrings/com.rabbitmq.team.gpg] https://deb1.rabbitmq.com/rabbitmq-erlang/ubuntu/noble noble main
-deb [arch=amd64 signed-by=/usr/share/keyrings/com.rabbitmq.team.gpg] https://deb2.rabbitmq.com/rabbitmq-erlang/ubuntu/noble noble main
-deb [arch=amd64 signed-by=/usr/share/keyrings/com.rabbitmq.team.gpg] https://deb1.rabbitmq.com/rabbitmq-server/ubuntu/noble noble main
-deb [arch=amd64 signed-by=/usr/share/keyrings/com.rabbitmq.team.gpg] https://deb2.rabbitmq.com/rabbitmq-server/ubuntu/noble noble main
-""",
+        rabbitmq_repo_lines(codename),
     )
     write_file(
         Path("/etc/apt/preferences.d/rabbitmq"),
@@ -732,6 +728,46 @@ def task_acceptance(context: InstallContext, task_id: str) -> None:
     except urllib.error.URLError as exc:
         raise InstallError(f"Nginx 首页访问失败: {exc}") from exc
     context.progress(task_id, 100, "全部验收检查通过")
+
+
+UBUNTU_CODENAME = {"22.04": "jammy", "24.04": "noble"}
+
+
+def ubuntu_codename(version_id: str) -> str:
+    try:
+        return UBUNTU_CODENAME[version_id]
+    except KeyError as exc:
+        raise InstallError("在线直装只支持 Ubuntu 22.04（jammy）和 24.04（noble）") from exc
+
+
+def require_ubuntu() -> tuple[dict[str, str], str]:
+    release = parse_os_release()
+    version = release.get("VERSION_ID", "")
+    if release.get("ID") != "ubuntu" or version not in UBUNTU_CODENAME:
+        raise InstallError(f"需要 Ubuntu 22.04 或 24.04，当前为 {release.get('PRETTY_NAME', 'unknown')}")
+    return release, UBUNTU_CODENAME[version]
+
+
+def mariadb_repo_line(codename: str) -> str:
+    return (
+        "deb [arch=amd64 signed-by=/etc/apt/keyrings/mariadb-keyring.gpg] "
+        f"https://deb.mariadb.org/11.4/ubuntu {codename} main\n"
+    )
+
+
+def rabbitmq_repo_lines(codename: str) -> str:
+    parts = []
+    for host in (
+        "deb1.rabbitmq.com/rabbitmq-erlang",
+        "deb2.rabbitmq.com/rabbitmq-erlang",
+        "deb1.rabbitmq.com/rabbitmq-server",
+        "deb2.rabbitmq.com/rabbitmq-server",
+    ):
+        parts.append(
+            "deb [arch=amd64 signed-by=/usr/share/keyrings/com.rabbitmq.team.gpg] "
+            f"https://{host}/ubuntu/{codename} {codename} main"
+        )
+    return "\n".join(parts) + "\n"
 
 
 def parse_os_release() -> dict[str, str]:
