@@ -15,6 +15,7 @@ BASE_PACKAGES=(
   tcl libsystemd-dev
   libpcre3 libpcre3-dev zlib1g zlib1g-dev libssl-dev
   apparmor-utils apt-transport-https
+  libjemalloc-dev
 )
 MARIADB_PACKAGES=(mariadb-server mariadb-client)
 JDK_PACKAGES=(openjdk-17-jdk-headless)

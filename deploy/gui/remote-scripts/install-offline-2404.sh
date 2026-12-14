@@ -457,6 +457,27 @@ compile_redis() {
   # 默认已经去掉成员名开头的 /，官方源码包也是相对路径。
   tar -xzf "$archive" -C "$src"
   [[ -d "$src/redis-${REDIS_VERSION}" ]] || die "Redis 源码目录不存在"
+  # Redis 7.4 的 threads_mngr.c 会 #include <jemalloc/jemalloc.h>。
+  # 开发包打进离线 deb 仓库，避免系统里没有这个头文件。
+  if [[ ! -f /usr/include/jemalloc/jemalloc.h ]]; then
+    local runtime="" dev="" f
+    shopt -s nullglob
+    for f in "$SCRIPT_DIR"/deb-repo/libjemalloc2_*.deb "$SCRIPT_DIR"/deb-repo/libjemalloc-dev_*.deb; do
+      case "$(basename "$f")" in
+        libjemalloc2_*) runtime=$f ;;
+        libjemalloc-dev_*) dev=$f ;;
+      esac
+    done
+    shopt -u nullglob
+    [[ -n "$dev" ]] || die "编译 Redis 需要 jemalloc/jemalloc.h。离线包 deb-repo 里要有 libjemalloc-dev"
+    if [[ -n "$runtime" ]]; then
+      dpkg -i "$runtime" "$dev"
+    else
+      dpkg -i "$dev"
+    fi
+    [[ -f /usr/include/jemalloc/jemalloc.h ]] || die "已安装 libjemalloc-dev，仍找不到 jemalloc/jemalloc.h"
+    log "已从离线包安装 libjemalloc-dev"
+  fi
   log "编译 Redis ${REDIS_VERSION}..."
   make -C "$src/redis-${REDIS_VERSION}" -j "$JOBS" USE_SYSTEMD=yes
   make -C "$src/redis-${REDIS_VERSION}" USE_SYSTEMD=yes install PREFIX=/data/app/redis
