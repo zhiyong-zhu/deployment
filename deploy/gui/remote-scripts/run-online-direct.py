@@ -13,6 +13,7 @@ def load_engine():
         sys.exit(f"找不到 installer_engine.py: {path}")
     spec = importlib.util.spec_from_file_location("cict_installer_engine", path)
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
