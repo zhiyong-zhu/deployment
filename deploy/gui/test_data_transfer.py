@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import shutil
+import subprocess
 import tarfile
 import tempfile
 import threading
@@ -566,6 +567,41 @@ class DataTransferTest(unittest.TestCase):
         store.mode = "loop"
         _path, _name, err = gui.export_data(str(root), "rustfs")
         self.assertIn("分页没有前进", err)
+
+    def test_ops_page_script_parses(self):
+        """页面脚本必须能被解析。管理按钮的引号写在原始字符串里，多一个反斜杠会在打开页面时报 Unexpected string。"""
+        page = gui.PAGE
+        script = page.split("<script>", 1)[1].split("</script>", 1)[0]
+        button = next(line.strip() for line in script.splitlines() if "html+=" in line and "runManage" in line)
+        download = next(line.strip() for line in script.splitlines() if "CICT_DOWNLOAD" in line and ".match(" in line)
+        self.assertEqual(
+            button,
+            "html+='<button class=\"btn\" style=\"margin-right:6px\" "
+            "onclick=\"runManage(\\''+act+'\\',\\''+svc+'\\')\">'+zh+'</button>';",
+        )
+        self.assertEqual(download, "const dl=all.match(/CICT_DOWNLOAD=(\\S+)/);")
+        node = shutil.which("node")
+        if node is None:
+            return
+        with tempfile.NamedTemporaryFile("w", suffix=".js") as handle:
+            handle.write(script)
+            handle.flush()
+            checked = subprocess.run([node, "--check", handle.name], capture_output=True, text=True)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        expected = (
+            '<button class="btn" style="margin-right:6px" '
+            "onclick=\"runManage('restart','mariadb')\">重启</button>"
+        )
+        harness = (
+            "const all='before\\nCICT_DOWNLOAD=/api/remote-download?id=abc123\\nafter';\n"
+            + download + "\n"
+            + "if(!dl||dl[1]!=='/api/remote-download?id=abc123'){console.error(JSON.stringify(dl));process.exit(1)}\n"
+            + "let html='';const act='restart',svc='mariadb',zh='重启';\n"
+            + button + "\n"
+            + "if(html!==" + json.dumps(expected) + "){console.error(html);process.exit(2)}\n"
+        )
+        ran = subprocess.run([node, "-e", harness], capture_output=True, text=True)
+        self.assertEqual(ran.returncode, 0, ran.stderr or ran.stdout)
 
     def test_http_page_and_api(self):
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), gui.Handler)
