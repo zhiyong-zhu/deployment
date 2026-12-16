@@ -68,12 +68,42 @@ class RemotePlanTest(unittest.TestCase):
         self.assertNotIn("id=\"rm-mq-host\"", page)
         self.assertNotIn("id=\"rm-rustfs\"", page)
         self.assertIn("不用手填", page)
+        self.assertIn("JAR 和前端 zip 可以留空", page)
+        self.assertIn("不启动业务容器", page)
+        self.assertIn("示例页", page)
+        self.assertNotIn("含 app 时才需要 JAR", page)
+        self.assertNotIn("在线模式需要提供 JAR", page)
+        empty_opts, empty_err = gui.online_install_options({}, True, "")
+        self.assertEqual(empty_err, "")
+        self.assertEqual(empty_opts, ["--online"])
+        with_jar, jar_err = gui.online_install_options(
+            {"app_jar": "/opt/cict.jar", "frontend": "/opt/dist.zip", "tag": "2.1.2"}, True, "")
+        self.assertEqual(jar_err, "")
+        self.assertEqual(with_jar, ["--online", "--app-jar", "/opt/cict.jar", "--tag", "2.1.2", "--frontend", "/opt/dist.zip"])
+        missing_tag, tag_err = gui.online_install_options({"app_jar": "/opt/cict.jar"}, True, "")
+        self.assertIn("版本号", tag_err)
+        self.assertIsNone(missing_tag)
         self.assertIn("/etc/cict/secrets.env", page)
         self.assertIn("runRemote", page)
         self.assertIn("onclick=\"runManage(\\''+act+'\\',\\''+svc+'\\')\"", page)
         self.assertNotIn("runManage(\\\\''", page)
         self.assertIn("CICT_DOWNLOAD=(\\S+)", page)
         self.assertNotIn("CICT_DOWNLOAD=(\\\\S+)", page)
+
+    def test_docker_online_without_jar_or_frontend_still_plans(self):
+        result = plan(
+            os="ubuntu-24.04", method="docker", profiles=["mariadb", "rustfs", "rabbitmq", "app"],
+            db_host="10.0.0.2", db_port="3306", mq_host="10.0.0.3", mq_port="5672",
+            rustfs_upstream="http://10.0.0.4:9000",
+        )
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertIn("--online", result["command"])
+        self.assertNotIn("--app-jar", result["command"])
+        self.assertNotIn("--frontend", result["command"])
+        script = (DEPLOY / "bundle" / "install.sh").read_text(encoding="utf-8")
+        self.assertIn("环境已装好，业务还没放上来", script)
+        self.assertIn("docker compose up -d --no-deps nginx", script)
+        self.assertNotIn("在线模式需要提供 JAR", script)
 
     def test_rejects_mismatched_os_and_method(self):
         cases = [

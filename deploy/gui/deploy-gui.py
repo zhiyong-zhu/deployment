@@ -2078,7 +2078,7 @@ HTML = r"""<!DOCTYPE html>
 <section id="tab-deploy">
  <ol class="steps"><li>1. 添加机器</li><li>2. 勾选组件和安装方式</li><li>3. 按清单部署</li></ol>
  <div class="card"><h2>要安装的机器</h2>
-  <div class="hint">点上方「添加机器」。每台填写主机、SSH 用户、私钥、系统、安装方式和组件。组件仍是 MariaDB、RustFS、RabbitMQ、app。app 含 Redis、后端和 Nginx，不拆开。一台四个都勾上就是全套。部署时 SSH 执行 <code>hostname -I</code>，取第一个非回环 IPv4，当作数据库、队列和 RustFS 的地址，不用手填。密码写在 <code>/etc/cict/secrets.env</code>（直装）或部署目录 <code>.env</code>（Docker），再自动读回来写到装 app 的那台。同一台 Docker 用 mariadb、rabbitmq、rustfs 服务名。私钥只填本机路径。</div>
+  <div class="hint">点上方「添加机器」。每台填写主机、SSH 用户、私钥、系统、安装方式和组件。组件仍是 MariaDB、RustFS、RabbitMQ、app。app 含 Redis、后端和 Nginx，不拆开。一台四个都勾上就是全套。Docker 在线时 JAR 和前端 zip 可以留空：先装 MariaDB、Redis、RabbitMQ、RustFS 和 Nginx，Nginx 放示例页，不启动业务容器。部署时 SSH 执行 <code>hostname -I</code>，取第一个非回环 IPv4，当作数据库、队列和 RustFS 的地址，不用手填。密码写在 <code>/etc/cict/secrets.env</code>（直装）或部署目录 <code>.env</code>（Docker），再自动读回来写到装 app 的那台。同一台 Docker 用 mariadb、rabbitmq、rustfs 服务名。私钥只填本机路径。</div>
   <div id="rm-machines"></div>
   <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px">
    <button class="btn" onclick="runRemote(true)">查看将执行的命令</button>
@@ -2097,7 +2097,7 @@ HTML = r"""<!DOCTYPE html>
   </div><br>
   <button class="btn orange" onclick="runInstall()">执行安装/升级</button>
   <span class="hint" id="runstate" style="display:inline;margin-left:12px"></span>
-  <div class="hint">与命令行重跑 install.sh 等价：保留已有密码与数据。本机组件在「变更」页的 <code>COMPOSE_PROFILES</code>：mariadb、rustfs、rabbitmq、app。含 app 时才需要 JAR 或前端；只装库和文件可以不填。多台请用上面的清单，不要在这里手填数据库地址。</div>
+  <div class="hint">与命令行重跑 install.sh 等价：保留已有密码与数据。JAR 和前端 zip 都不是必填。留空时先装 MariaDB、Redis、RabbitMQ、RustFS 和 Nginx，Nginx 放示例页，不启动业务容器。之后再补 JAR、前端和版本号重跑。本机组件在「变更」页的 <code>COMPOSE_PROFILES</code>。</div>
  </div>
  <div class="card"><h2>只在这台运维机上直装</h2>
   <div class="field" style="max-width:420px"><label>直装方式</label>
@@ -2323,9 +2323,9 @@ async function load(){
   p.insertAdjacentHTML('beforeend',field(k,label,val,false));}
  for(const[k,label,val]of CFG.secrets){s.insertAdjacentHTML('beforeend',field(k,label,val,true));}
  if(CFG.mode==='online'){const o=$('online-box');o.style.display='grid';
-  o.innerHTML=field('app_jar','后端 JAR 路径（服务器上的路径，留空=不升级后端）',CFG.app_jar||'',false)
-   +field('frontend','前端产物路径（zip 或目录，留空=不升级前端）',CFG.frontend||'',false)
-   +field('tag','版本号（升级后端时必填）',CFG.tag||'',false);}
+  o.innerHTML=field('app_jar','后端 JAR（可选，留空不启动业务容器）',CFG.app_jar||'',false)
+   +field('frontend','前端 zip 或目录（可选，留空则用示例页）',CFG.frontend||'',false)
+   +field('tag','版本号（只有填写了 JAR 才要填）',CFG.tag||'',false);}
  const enabled=CFG.service_enabled||{};
  $('log-svc').innerHTML=[['mariadb','MariaDB'],['redis','Redis'],['rabbitmq','RabbitMQ'],
   ['rustfs','RustFS'],['cict','CICT 后端'],['nginx','Nginx']].map(([v,l])=>
@@ -2619,9 +2619,9 @@ function machineHtml(m){
   +'<div class="grid rm-docker"><div class="field"><label>下游部署目录</label>'
   +'<input data-f="target_dir" type="text" value="'+esc(m.target_dir||'/data/app/cict-docker')+'" autocomplete="off"></div></div>'
   +'<div class="grid rm-app-fields">'
-  +'<div class="field"><label>下游上的 JAR（可选）</label><input data-f="jar" type="text" value="'+esc(m.jar)+'" placeholder="/opt/cict.jar" autocomplete="off"></div>'
-  +'<div class="field"><label>下游上的前端（可选）</label><input data-f="frontend" type="text" value="'+esc(m.frontend)+'" placeholder="/opt/dist.zip" autocomplete="off"></div>'
-  +'<div class="field"><label>版本号（Docker 且提供 JAR 时必填）</label><input data-f="tag" type="text" value="'+esc(m.tag)+'" placeholder="2.1.2" autocomplete="off"></div>'
+  +'<div class="field"><label>下游上的 JAR（可选，留空不启动业务容器）</label><input data-f="jar" type="text" value="'+esc(m.jar)+'" placeholder="留空即可" autocomplete="off"></div>'
+  +'<div class="field"><label>前端 zip 或目录（可选，留空则用示例页）</label><input data-f="frontend" type="text" value="'+esc(m.frontend)+'" placeholder="留空即可" autocomplete="off"></div>'
+  +'<div class="field"><label>版本号（只有填写了 JAR 才要填）</label><input data-f="tag" type="text" value="'+esc(m.tag)+'" placeholder="2.1.2" autocomplete="off"></div>'
   +'</div>';
 }
 function readMachines(){
@@ -3246,20 +3246,10 @@ class Handler(BaseHTTPRequestHandler):
         values = target_env(target)
         needs_app = "app" in profiles_of(target)
         if MODE == "online":
-            app_jar = payload.get("app_jar") or ""
-            frontend = payload.get("frontend") or ""
-            tag = payload.get("tag") or values.get("CICT_IMAGE_TAG", "")
-            if needs_app and not (app_jar or frontend):
-                return {"ok": False, "error": "在线模式需要提供 JAR 路径和/或前端路径（完整安装两者都要）"}
-            if needs_app and app_jar and not tag:
-                return {"ok": False, "error": "升级后端需要版本号（tag）"}
-            cmd.append("--online")
-            if needs_app and app_jar:
-                cmd += ["--app-jar", app_jar]
-            if needs_app and frontend:
-                cmd += ["--frontend", frontend]
-            if needs_app and app_jar:
-                cmd += ["--tag", tag]
+            extra, err = online_install_options(payload, needs_app, values.get("CICT_IMAGE_TAG", ""))
+            if err:
+                return {"ok": False, "error": err}
+            cmd.extend(extra)
         if not INSTALL_SH.is_file():
             return {"ok": False, "error": f"找不到 {INSTALL_SH}"}
         if payload.get("docker_apt_mirror"):
@@ -3267,6 +3257,21 @@ class Handler(BaseHTTPRequestHandler):
         if payload.get("registry_mirror"):
             cmd += ["--registry-mirror", payload["registry_mirror"]]
         return {"ok": JOB.start(cmd, label="install.sh"), "cmd": " ".join(cmd)}
+
+
+def online_install_options(payload, needs_app, existing_tag=""):
+    """在线 Docker 安装的附加参数。JAR 和前端都可以不填。"""
+    app_jar = (payload.get("app_jar") or "").strip()
+    frontend = (payload.get("frontend") or "").strip()
+    tag = (payload.get("tag") or existing_tag or "").strip()
+    if needs_app and app_jar and not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", tag or ""):
+        return None, "填写了 JAR 就要写版本号（tag）"
+    extra = ["--online"]
+    if needs_app and app_jar:
+        extra += ["--app-jar", app_jar, "--tag", tag]
+    if needs_app and frontend:
+        extra += ["--frontend", frontend]
+    return extra, ""
 
 
 def remote_layout():

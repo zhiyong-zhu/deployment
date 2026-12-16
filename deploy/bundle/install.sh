@@ -268,7 +268,7 @@ if [[ "$CONSOLE_ONLY" -eq 1 ]]; then
 远程先建隧道: ssh -L 8788:127.0.0.1:8788 <用户>@<服务器IP>
 后续步骤 : 全部在浏览器里完成——
   ① 概览查看状态；② 配置填参数并保存 .env；
-  ③ 升级页填 JAR/前端路径与版本号后点「执行安装/升级」完成部署
+  ③ 部署页的 JAR 和前端可以留空，先装环境；要上业务再补 JAR、前端和版本号
 令牌文件 : $CONSOLE_DIR/gui/console.env （重装保留；忘记时查看该文件）
 =======================================================
 EOF
@@ -310,7 +310,7 @@ if [[ "$ONLINE" -eq 1 && "$CONSOLE_ONLY" -eq 0 ]]; then
     if [[ -n "$APP_JAR" ]]; then
       [[ -n "$TAG" && "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "升级后端必须提供合法版本标签 --tag"
     else
-      log "未提供 JAR 时不启动后端和 Nginx，只安装本机 profile 里的依赖服务"
+      log "未提供 JAR：不启动业务容器。Nginx 会起来；没有前端时用示例页。"
     fi
   else
     log "本机不含 app，不部署后端和 Nginx，忽略 JAR/前端"
@@ -584,6 +584,24 @@ if [[ -n "${SRC_HTML:-}" ]]; then
   [[ -f "$TARGET_DIR/nginx/html/index.html" ]] || die "前端目录缺少 index.html，请检查 --frontend 产物"
   chmod -R a+rX "$TARGET_DIR/nginx/html"
 fi
+EXAMPLE_PAGE=0
+if [[ "$ONLINE" -eq 1 ]] && profile_enabled app && [[ -z "${SRC_HTML:-}" ]] \
+   && [[ ! -f "$TARGET_DIR/nginx/html/index.html" ]]; then
+  mkdir -p "$TARGET_DIR/nginx/html"
+  cat > "$TARGET_DIR/nginx/html/index.html" <<'EOF'
+<!DOCTYPE html>
+<html lang="zh"><head><meta charset="utf-8"><title>CICT 环境已就绪</title>
+<style>body{font-family:system-ui,"PingFang SC","Microsoft YaHei",sans-serif;margin:48px auto;max-width:640px;color:#1f2937;line-height:1.7}h1{font-size:22px}</style>
+</head><body>
+<h1>环境已装好，业务还没放上来</h1>
+<p>这是示例页，不是正式前端。MariaDB、Redis、RabbitMQ、RustFS 和 Nginx 已安装。业务容器没有启动。</p>
+<p>补上后端 JAR 和前端 zip 后，用同一条安装命令重跑，就会换成正式页面并启动业务。</p>
+</body></html>
+EOF
+  chmod a+rX "$TARGET_DIR/nginx/html" "$TARGET_DIR/nginx/html/index.html"
+  EXAMPLE_PAGE=1
+  log "未提供前端，已写入示例页。业务容器不会启动。"
+fi
 if [[ "$ONLINE" -eq 1 && -n "${FRONTEND_TMP:-}" && "$FRONTEND_TMP" != "$FRONTEND" ]]; then
   rm -rf "$FRONTEND_TMP"
 fi
@@ -730,7 +748,7 @@ elif [[ -f "$TARGET_DIR/cict/app.jar" ]] \
 elif [[ -f "$TARGET_DIR/cict/app.jar" ]]; then
   log "有 app.jar 但无镜像 cict/backend:$BUNDLE_TAG，本次只拉起依赖服务；补后端请带 --app-jar --tag 重跑"
 else
-  log "未提供后端 JAR，本次只安装 Docker 与依赖服务（MariaDB/Redis/RabbitMQ/RustFS）"
+  log "未提供后端 JAR，不启动业务容器。依赖服务和 Nginx 仍会安装。"
 fi
 
 # 在线模式：始终拉取官方依赖镜像；提供 --app-jar 时再拉基础镜像并构建后端。
@@ -824,9 +842,9 @@ PYEOF
 fi
 
 # 离线模式镜像已在第 2 步 docker load 载入，在线模式刚拉取完成。
-# 有 app 但没有可用后端时，仍启动 Redis，不启动 cict / nginx（与「先只装依赖」一致）。
+# 没有可用后端时仍启动 Redis 和 Nginx，不启动业务容器 cict。
 apply_rustfs_upstream
-if profile_enabled app && [[ "$HAVE_BACKEND" -eq 1 ]]; then
+if profile_enabled app && [[ "$HAVE_BACKEND" -eq 1 || "$EXAMPLE_PAGE" -eq 1 || -n "${SRC_HTML:-}" || -f "$TARGET_DIR/nginx/html/index.html" ]]; then
   log "校验 Nginx 语法..."
   docker compose run --rm --no-deps nginx nginx -t
 fi
@@ -840,15 +858,18 @@ if profile_enabled app; then
   if [[ "$HAVE_BACKEND" -eq 1 ]]; then
     START_SERVICES+=(cict nginx)
   else
-    log "没有可用后端，本次不启动 cict / nginx"
+    log "没有可用后端，不启动业务容器 cict"
   fi
 fi
 log "启动本机服务: ${START_SERVICES[*]-（无）}"
 docker compose up -d "${START_SERVICES[@]}"
 # conf.d 是目录 bind mount，其内容更新不会触发 compose 重建容器：
-# 显式强制重建 nginx，确保加载的是本轮刚同步的配置而非残留旧配置
+# 显式强制重建 nginx，确保加载的是本轮刚同步的配置而非残留旧配置。
+# 没有业务容器时用 --no-deps，避免 compose 把 cict 一起拉起来。
 if profile_enabled app && [[ "$HAVE_BACKEND" -eq 1 ]]; then
   docker compose up -d --force-recreate nginx
+elif profile_enabled app; then
+  docker compose up -d --no-deps nginx
 fi
 
 EXPECT_CONTAINERS=()
@@ -859,6 +880,8 @@ if profile_enabled app; then
   HEALTH_CONTAINERS+=(cict-redis)
   if [[ "$HAVE_BACKEND" -eq 1 ]]; then
     EXPECT_CONTAINERS+=(cict-app cict-nginx)
+  else
+    EXPECT_CONTAINERS+=(cict-nginx)
   fi
 fi
 profile_enabled rabbitmq && EXPECT_CONTAINERS+=(cict-rabbitmq) && HEALTH_CONTAINERS+=(cict-rabbitmq)
@@ -982,8 +1005,14 @@ RUSTFS_PORT_V="$(env_val RUSTFS_PORT)"; RUSTFS_PORT_V="${RUSTFS_PORT_V:-9000}"
     echo "后端 API 直连 : http://${SERVER_IP:-<服务器IP>}:${CICT_PORT_V}（绕过 nginx，供外部系统直连）"
     echo "后端镜像版本  : $BUNDLE_TAG"
   elif profile_enabled app; then
-    echo "本次未启动后端和 Nginx（未提供 --app-jar，或没有可用的后端镜像）。"
-    echo "下一步补应用包（会保留本次 .env 与数据卷）:"
+    echo "本次未启动业务容器（未提供 --app-jar，或没有可用的后端镜像）。"
+    if [[ "$EXAMPLE_PAGE" -eq 1 ]]; then
+      echo "示例页        : http://${SERVER_IP:-<服务器IP>}:${NGINX_PORT} （不是正式前端）"
+    else
+      echo "Nginx         : http://${SERVER_IP:-<服务器IP>}:${NGINX_PORT}"
+    fi
+    echo "已安装        : MariaDB、Redis、RabbitMQ、RustFS、Nginx"
+    echo "下一步补应用包（会保留本次 .env、示例页以外的已有前端，以及数据卷）:"
     echo "  sudo ./install.sh --online --app-jar <jar> --frontend <zip或目录> --tag <唯一版本号>"
   fi
   echo "运维控制台    : http://127.0.0.1:8788/?token=${CONSOLE_TOKEN}"
