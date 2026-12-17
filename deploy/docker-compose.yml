@@ -136,6 +136,19 @@ services:
       CICT_DB_PORT: ${CICT_DB_PORT:-3306}
       CICT_MQ_HOST: ${CICT_MQ_HOST:-rabbitmq}
       CICT_MQ_PORT: ${CICT_MQ_PORT:-5672}
+      # 环境变量高于 jar 内和挂载的 application.properties。
+      # 新 jar 的 Pike 在读不到 spring.datasource.url 时会连 localhost:3306。
+      # 这里按 cict/application.properties 里的同一组变量写死，换 jar 后不用重建镜像。
+      SPRING_DATASOURCE_URL: jdbc:mariadb://${CICT_DB_HOST:-mariadb}:${CICT_DB_PORT:-3306}/${MARIADB_DATABASE:-cict}
+      SPRING_DATASOURCE_USERNAME: ${MARIADB_USER}
+      SPRING_DATASOURCE_PASSWORD: ${MARIADB_PASSWORD}
+      SPRING_DATA_REDIS_HOST: redis
+      SPRING_DATA_REDIS_PORT: "6379"
+      SPRING_DATA_REDIS_PASSWORD: ${REDIS_PASSWORD}
+      SPRING_RABBITMQ_HOST: ${CICT_MQ_HOST:-rabbitmq}
+      SPRING_RABBITMQ_PORT: ${CICT_MQ_PORT:-5672}
+      SPRING_RABBITMQ_USERNAME: ${RABBITMQ_DEFAULT_USER}
+      SPRING_RABBITMQ_PASSWORD: ${RABBITMQ_DEFAULT_PASS}
       # 预签 URL 的 S3 对外地址（浏览器直传用），留空回退容器内地址；见 .env.example
       CICT_PUBLIC_S3_ENDPOINT: ${CICT_PUBLIC_S3_ENDPOINT:-http://rustfs:9000}
     # 与 Dockerfile 一致。换 jar 重建镜像后仍读挂载的 cict/application.properties，不用 jar 内的 localhost:3306。

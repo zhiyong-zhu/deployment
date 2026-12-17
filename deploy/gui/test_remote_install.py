@@ -97,6 +97,8 @@ class RemotePlanTest(unittest.TestCase):
         self.assertIn(needle, dockerfile)
         self.assertIn("spring.config.location", dockerfile)
         self.assertIn(needle, compose)
+        self.assertIn("SPRING_DATASOURCE_URL: jdbc:mariadb://${CICT_DB_HOST:-mariadb}:${CICT_DB_PORT:-3306}/${MARIADB_DATABASE:-cict}", compose)
+        self.assertNotIn("jdbc:mariadb://localhost:3306", compose)
         old = 'ENTRYPOINT ["java", "-jar", "/app/app.jar", "--spring.config.additional-location=/etc/cict/application.properties"]\n'
         updated = gui.ensure_backend_entrypoint("FROM scratch\n" + old)
         self.assertIn(needle, updated)
