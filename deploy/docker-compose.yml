@@ -138,6 +138,8 @@ services:
       CICT_MQ_PORT: ${CICT_MQ_PORT:-5672}
       # 预签 URL 的 S3 对外地址（浏览器直传用），留空回退容器内地址；见 .env.example
       CICT_PUBLIC_S3_ENDPOINT: ${CICT_PUBLIC_S3_ENDPOINT:-http://rustfs:9000}
+    # 与 Dockerfile 一致。换 jar 重建镜像后仍读挂载的 cict/application.properties，不用 jar 内的 localhost:3306。
+    entrypoint: ["java", "-jar", "/app/app.jar", "--spring.config.location=optional:classpath:/,optional:classpath:/config/,optional:file:/etc/cict/application.properties"]
     volumes:
       - ./logs/cict:/data/logs
       # 挂载部署目录的配置（覆盖镜像内 COPY 的副本）：改配置只需 up -d 重建容器，无需重新 build 镜像

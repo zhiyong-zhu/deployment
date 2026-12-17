@@ -90,6 +90,19 @@ class RemotePlanTest(unittest.TestCase):
         self.assertIn("CICT_DOWNLOAD=(\\S+)", page)
         self.assertNotIn("CICT_DOWNLOAD=(\\\\S+)", page)
 
+    def test_jar_upgrade_keeps_external_datasource_config(self):
+        dockerfile = (DEPLOY / "cict" / "Dockerfile").read_text(encoding="utf-8")
+        compose = (DEPLOY / "docker-compose.yml").read_text(encoding="utf-8")
+        needle = "optional:file:/etc/cict/application.properties"
+        self.assertIn(needle, dockerfile)
+        self.assertIn("spring.config.location", dockerfile)
+        self.assertIn(needle, compose)
+        old = 'ENTRYPOINT ["java", "-jar", "/app/app.jar", "--spring.config.additional-location=/etc/cict/application.properties"]\n'
+        updated = gui.ensure_backend_entrypoint("FROM scratch\n" + old)
+        self.assertIn(needle, updated)
+        self.assertNotIn("spring.config.additional-location", updated)
+        self.assertEqual(gui.ensure_backend_entrypoint(updated), updated)
+
     def test_docker_online_without_jar_or_frontend_still_plans(self):
         result = plan(
             os="ubuntu-24.04", method="docker", profiles=["mariadb", "rustfs", "rabbitmq", "app"],

@@ -951,13 +951,34 @@ def backup_rotate(path, keep=3):
         old.unlink(missing_ok=True)
 
 
+BACKEND_ENTRYPOINT = (
+    'ENTRYPOINT ["java", "-jar", "/app/app.jar", '
+    '"--spring.config.location=optional:classpath:/,optional:classpath:/config/,'
+    'optional:file:/etc/cict/application.properties"]'
+)
+
+
+def ensure_backend_entrypoint(text):
+    """换 jar 重建镜像时，让 /etc/cict/application.properties 压过 jar 内的数据库地址。"""
+    if "optional:file:/etc/cict/application.properties" in text and "spring.config.location" in text:
+        return text
+    if re.search(r"^ENTRYPOINT\s+\[", text, flags=re.M):
+        return re.sub(r"^ENTRYPOINT\s+\[.*\]\s*$", BACKEND_ENTRYPOINT, text, count=1, flags=re.M)
+    return text.rstrip() + "\n" + BACKEND_ENTRYPOINT + "\n"
+
+
 def upgrade_backend(target_dir, temp_path, new_tag=""):
     """独立升级后端：校验 JAR → 备份 → 替换 → 重新构建镜像并重建 cict 容器。"""
     base = Path(target_dir)
-    if not (base / "cict" / "Dockerfile").is_file():
+    dockerfile = base / "cict" / "Dockerfile"
+    props = base / "cict" / "application.properties"
+    if not dockerfile.is_file():
         return {"ok": False, "error": f"{target_dir}/cict 不是有效的部署目录"}
+    if not props.is_file():
+        return {"ok": False, "error": "找不到 cict/application.properties，换 JAR 后无法使用其中的数据库地址"}
     if not zipfile.is_zipfile(temp_path):
         return {"ok": False, "error": "不是有效的 JAR 文件（zip 结构校验失败）"}
+    dockerfile.write_text(ensure_backend_entrypoint(dockerfile.read_text(encoding="utf-8")), encoding="utf-8")
     jar = base / "cict" / "app.jar"
     jar.parent.mkdir(parents=True, exist_ok=True)
     backup_rotate(jar)
