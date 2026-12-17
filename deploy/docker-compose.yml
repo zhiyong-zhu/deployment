@@ -138,10 +138,11 @@ services:
       CICT_MQ_PORT: ${CICT_MQ_PORT:-5672}
       # 环境变量高于 jar 内和挂载的 application.properties。
       # 新 jar 的 Pike 在读不到 spring.datasource.url 时会连 localhost:3306。
-      # 这里按 cict/application.properties 里的同一组变量写死，换 jar 后不用重建镜像。
+      # Hikari 有时只认 jdbc-url，所以两处都写。
       SPRING_DATASOURCE_URL: jdbc:mariadb://${CICT_DB_HOST:-mariadb}:${CICT_DB_PORT:-3306}/${MARIADB_DATABASE:-cict}
       SPRING_DATASOURCE_USERNAME: ${MARIADB_USER}
       SPRING_DATASOURCE_PASSWORD: ${MARIADB_PASSWORD}
+      SPRING_DATASOURCE_HIKARI_JDBCURL: jdbc:mariadb://${CICT_DB_HOST:-mariadb}:${CICT_DB_PORT:-3306}/${MARIADB_DATABASE:-cict}
       SPRING_DATA_REDIS_HOST: redis
       SPRING_DATA_REDIS_PORT: "6379"
       SPRING_DATA_REDIS_PASSWORD: ${REDIS_PASSWORD}
@@ -151,8 +152,19 @@ services:
       SPRING_RABBITMQ_PASSWORD: ${RABBITMQ_DEFAULT_PASS}
       # 预签 URL 的 S3 对外地址（浏览器直传用），留空回退容器内地址；见 .env.example
       CICT_PUBLIC_S3_ENDPOINT: ${CICT_PUBLIC_S3_ENDPOINT:-http://rustfs:9000}
-    # 与 Dockerfile 一致。换 jar 重建镜像后仍读挂载的 cict/application.properties，不用 jar 内的 localhost:3306。
-    entrypoint: ["java", "-jar", "/app/app.jar", "--spring.config.location=optional:classpath:/,optional:classpath:/config/,optional:file:/etc/cict/application.properties"]
+    # 覆盖镜像里的 ENTRYPOINT。只改 Dockerfile 再 up -d 不会重建镜像。
+    # 命令行参数优先级最高，把 .env 的 CICT_DB_HOST 直接传给 Spring。
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        echo "CICT 数据库: $${SPRING_DATASOURCE_URL:-未设置}"
+        exec java -jar /app/app.jar \
+          --spring.config.location=optional:classpath:/,optional:classpath:/config/,optional:file:/etc/cict/application.properties \
+          --spring.datasource.url="$$SPRING_DATASOURCE_URL" \
+          --spring.datasource.username="$$SPRING_DATASOURCE_USERNAME" \
+          --spring.datasource.password="$$SPRING_DATASOURCE_PASSWORD" \
+          --spring.datasource.hikari.jdbc-url="$$SPRING_DATASOURCE_URL"
     volumes:
       - ./logs/cict:/data/logs
       # 挂载部署目录的配置（覆盖镜像内 COPY 的副本）：改配置只需 up -d 重建容器，无需重新 build 镜像
