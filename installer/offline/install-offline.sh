@@ -273,11 +273,15 @@ offline_apt_opts() {
 }
 
 install_debs() {
-  local empty list
-  prepare_offline_deb_repo "$SCRIPT_DIR/deb-repo" 1
+  local empty list repo
+  # 只规范化临时副本，原包及其校验清单在重装后仍然有效。
+  repo="$(mktemp -d "$WORK/deb-repo.XXXXXX")"
+  cp "$SCRIPT_DIR/deb-repo/Packages.gz" "$repo/"
+  ln -s "$SCRIPT_DIR"/deb-repo/*.deb "$repo/"
+  prepare_offline_deb_repo "$repo" 1
   empty="$(mktemp -d "$WORK/apt-parts.XXXXXX")"
   list="$(mktemp "$WORK/sources.XXXXXX")"
-  printf 'deb [trusted=yes] file:%s ./\n' "$SCRIPT_DIR/deb-repo" > "$list"
+  printf 'deb [trusted=yes] file:%s ./\n' "$repo" > "$list"
   offline_apt_opts "$list" "$empty"
   log "从离线仓库安装 deb（不访问网络源）..."
   apt-get "${OFFLINE_APT_OPTS[@]}" update
@@ -1008,11 +1012,7 @@ preflight() {
   [[ -f "$SCRIPT_DIR/sources/redis/redis-${REDIS_VERSION}.tar.gz" ]] || die "缺少 Redis 源码包"
   [[ -f "$SCRIPT_DIR/sources/nginx/nginx-${NGINX_VERSION}.tar.gz" ]] || die "缺少 Nginx 源码包"
   log "校验离线包..."
-  # Packages 与 Packages.gz 会在安装时把 Filename 收成 ./文件名，不参与重复校验。
-  (
-    cd "$SCRIPT_DIR"
-    grep -Ev '[[:space:]]\./deb-repo/Packages(\.gz)?$' manifest.sha256 | sha256sum -c -
-  ) || die "离线包校验失败"
+  (cd "$SCRIPT_DIR" && sha256sum -c manifest.sha256) || die "离线包校验失败，请重新解压原包"
   install -d /data /data/app
   local avail_kb avail_gb
   avail_kb="$(df -Pk /data | awk 'NR==2 {print $4}')"
@@ -1103,7 +1103,7 @@ PY
   printf 'Package: dummy\nVersion: 1\nFilename: ./dummy.deb\nSize: 0\n' | gzip -c > "$repo/Packages.gz"
   prepare_offline_deb_repo "$repo" 1
   [[ -f "$repo/Packages" ]] || die "只有 Packages.gz 时未生成 Packages"
-  mode="$(stat -c '%a' "$repo/Packages")"
+  mode="$(python3 -c 'import os, sys; print(format(os.stat(sys.argv[1]).st_mode & 0o777, "o"))' "$repo/Packages")"
   [[ "$mode" == "644" ]] || die "Packages 权限是 ${mode}，应为 644"
   grep -qx "Filename: ./dummy.deb" "$repo/Packages" || die "相对 Filename 被改坏: $(cat "$repo/Packages")"
   gzip -dc "$repo/Packages.gz" | grep -qx "Filename: ./dummy.deb" || die "Packages.gz 的 Filename 不是相对路径"

@@ -75,14 +75,7 @@ sudo ./install-offline.sh
 
 索引里的 `Filename` 必须是 `./xxx.deb`。apt 会把 `file:` 仓库目录和 `Filename` 拼在一起；如果 `Filename` 已经是绝对路径，取包路径会变成「仓库目录 + 绝对路径」，报 `File not found`。安装不能加 `--no-download`，否则 apt 不去本地仓库取 deb，dpkg 只会拿到文件名。也不要 `apt install ./*.deb`：仓库里有互相冲突的可选包（`make` 与 `make-guile`、`cron` 与 `bcron` 等），只能按脚本里的包名安装。
 
-已经解压、并且索引曾被改成绝对路径的包，在解压目录的上一级路径是 `/home` 时，先补一条软链接再安装：
-
-```bash
-sudo ln -sfn /home /home/testuser/cict-direct-offline/deb-repo/home
-sudo ./install-offline.sh
-```
-
-软链接让被拼出来的路径重新指回真正的 deb。更新后的脚本会在安装前把 `Filename` 收成 `./文件名`，新包不需要这条软链接。
+安装器会校验完整清单，在临时目录中将索引里的绝对路径转换为相对路径，原包可重复校验、安装。如果旧脚本改写了已解压的索引导致校验失败，请重新解压已校验的原包。
 
 ## 没有 JAR / 前端
 
