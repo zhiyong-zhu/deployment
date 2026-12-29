@@ -2,9 +2,63 @@
 """在下游 Ubuntu 24.04 上按勾选组件跑现有的在线直装。不新写 apt 源。"""
 import argparse
 import importlib.util
+import os
 import secrets
 import sys
 from pathlib import Path
+
+
+DIRECT_SECRET_FILE = Path("/etc/cict/secrets.env")
+_SECRET_FIELDS = (
+    ("CICT_DATABASE_PASSWORD", "db_password", 24),
+    ("RABBITMQ_APP_PASSWORD", "rabbit_password", 24),
+    ("RABBITMQ_ADMIN_PASSWORD", "rabbit_admin_password", 24),
+    ("RUSTFS_ACCESS_KEY", "rustfs_access_key", 8),
+    ("RUSTFS_SECRET_KEY", "rustfs_secret", 24),
+)
+
+
+def parse_kv(text):
+    values = {}
+    for line in str(text or "").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        key, value = stripped.split("=", 1)
+        values[key.strip()] = value.strip().strip('"').strip("'")
+    return values
+
+
+def load_or_create_direct_secrets(path=DIRECT_SECRET_FILE):
+    """沿用 /etc/cict/secrets.env；缺的项才生成。不把密码打印出来。"""
+    existing = parse_kv(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    file_map = {}
+    engine_map = {}
+    created = not path.is_file()
+    for file_key, engine_key, nbytes in _SECRET_FIELDS:
+        current = existing.get(file_key, "")
+        if current:
+            engine_map[engine_key] = current
+            file_map[file_key] = current
+        else:
+            created = True
+            value = secrets.token_hex(nbytes)
+            engine_map[engine_key] = value
+            file_map[file_key] = value
+    if engine_map["rabbit_password"] == engine_map["rabbit_admin_password"]:
+        engine_map["rabbit_admin_password"] = secrets.token_hex(24)
+        file_map["RABBITMQ_ADMIN_PASSWORD"] = engine_map["rabbit_admin_password"]
+        created = True
+    if created:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lines = ["# CICT 直装密码。请备份。不要提交，也不要抄进安装报告。"]
+        lines.extend(f"{file_key}={file_map[file_key]}" for file_key, _engine_key, _nbytes in _SECRET_FIELDS)
+        temporary = path.with_name(path.name + ".tmp")
+        temporary.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+        os.chmod(path, 0o600)
+    return engine_map, created
 
 
 def load_engine():
@@ -64,13 +118,8 @@ def main():
 
     engine = load_engine()
     deploy_app = bool(args.app_jar and args.frontend)
-    secret_values = {
-        "db_password": secrets.token_hex(24),
-        "rabbit_password": secrets.token_hex(24),
-        "rabbit_admin_password": secrets.token_hex(24),
-        "rustfs_access_key": secrets.token_hex(8),
-        "rustfs_secret": secrets.token_hex(24),
-    }
+    secret_values, created = load_or_create_direct_secrets()
+    print("密码文件: /etc/cict/secrets.env" + ("（本次新建）" if created else "（沿用已有）"))
     config = {
         "server_name": engine.clean_label(args.server_name or "cict-server"),
         "data_root": "/data/app",
