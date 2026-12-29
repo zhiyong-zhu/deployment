@@ -4,7 +4,7 @@
 
 | 模式 | 命令 | 执行位置 | 行为 |
 |------|------|---------|------|
-| 在线（仅环境） | `sudo ./install.sh --online` | 仓库 `deploy/bundle/` 下 | 装 Docker Engine、拉官方镜像、只启动 MariaDB/Redis/RabbitMQ/RustFS |
+| 在线（仅环境） | `sudo ./install.sh --online` | 仓库 `deploy/bundle/` 下 | 装 Docker Engine、拉官方镜像、启动 MariaDB、Redis、RabbitMQ、RustFS 和 Nginx 示例页 |
 | 在线（完整） | `sudo ./install.sh --online --app-jar <jar> --frontend <zip或目录> --tag <版本>` | 同上 | 在上一行基础上构建后端并启动全部服务；jar/zip 也可稍后补上再重跑 |
 | 离线 | `sudo ./install.sh` | `build-bundle.sh` 产物的解压目录内 | 校验 manifest → 离线装 Docker Engine（本地 deb 仓库）→ 加载镜像 tar |
 
@@ -30,7 +30,7 @@ install.cmd -AppJar D:\pkg\cict.jar -Frontend D:\pkg\dist.zip -Tag 2.1.2
 
 ## 单文件便携安装器（在线部署）
 
-`make-portable.sh` 把 deploy/ 全部文件内嵌为一个自解压可执行 `dist/cict-installer.run`。不带 JAR 和前端也能装环境；用 `--profiles` 选择本机组件（写入 `COMPOSE_PROFILES`）。
+`make-portable.sh` 把 Docker 配置、运维控制台和直装脚本内嵌为一个自解压可执行 `dist/cict-installer.run`。不带 JAR 和前端也能装环境；用 `--profiles` 选择本机组件（写入 `COMPOSE_PROFILES`）。
 
 ```bash
 ./make-portable.sh
@@ -41,7 +41,7 @@ sudo ./dist/cict-installer.run --online --profiles rabbitmq,app
 sudo ./dist/cict-installer.run --online --app-jar <jar> --frontend <zip> --tag <版本>
 ```
 
-`--profiles` 取值：`mariadb`、`rustfs`、`rabbitmq`、`app`（Redis + 后端 + Nginx）。不含 `app` 不部署后端。含 `app` 但没给 JAR 时不启动后端和 Nginx。参数与 `install.sh` 完全一致。离线部署不适用（GB 级镜像不内嵌），仍使用 `build-bundle.sh` 的完整离线包。已生成的文件在 `deploy/bundle/dist/cict-installer.run`。
+`--profiles` 取值：`mariadb`、`rustfs`、`rabbitmq`、`app`（Redis + 后端 + Nginx）。不含 `app` 不部署后端。首次安装含 `app` 但没给 JAR 时启动 Redis 和 Nginx，保留现有前端或显示示例页。参数与 `install.sh` 完全一致。离线部署不适用（GB 级镜像不内嵌），仍使用 `build-bundle.sh` 的完整离线包。已生成的文件在 `deploy/bundle/dist/cict-installer.run`。
 
 ## 图形界面（可选）
 

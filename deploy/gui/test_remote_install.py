@@ -13,6 +13,7 @@ import time
 import unittest
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 GUI_DIR = Path(__file__).resolve().parent
 GUI_PATH = GUI_DIR / "deploy-gui.py"
@@ -117,8 +118,8 @@ class RemotePlanTest(unittest.TestCase):
         self.assertNotIn("--app-jar", result["command"])
         self.assertNotIn("--frontend", result["command"])
         script = (DEPLOY / "bundle" / "install.sh").read_text(encoding="utf-8")
-        self.assertIn("环境已装好，业务还没放上来", script)
-        self.assertIn("docker compose up -d --no-deps nginx", script)
+        self.assertIn("环境已装好，等待部署前端", script)
+        self.assertIn("docker compose up -d --no-deps --force-recreate nginx", script)
         self.assertNotIn("在线模式需要提供 JAR", script)
 
     def test_rejects_mismatched_os_and_method(self):
@@ -476,6 +477,118 @@ class RemotePlanTest(unittest.TestCase):
         self.assertFalse(created_again)
         self.assertEqual(again["db_password"], values["db_password"])
         self.assertNotEqual(again["rabbit_password"], again["rabbit_admin_password"])
+
+
+    def test_fleet_configures_credentials_before_starting_backend(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            key = Path(tmp) / "key"
+            key.touch()
+            target = Path(tmp) / "app"
+            target.mkdir()
+            env = target / ".env"
+            env.write_text("REDIS_PASSWORD=keep\nCICT_PUBLIC_S3_ENDPOINT=https://files.example\n")
+            common = {"user": "ubuntu", "key_path": str(key), "os": "ubuntu-24.04", "method": "docker"}
+            machines = [
+                dict(common, host="10.1.0.1", profiles=["app"], app_jar="/opt/app.jar",
+                     tag="test", target_dir=str(target)),
+                dict(common, host="10.1.0.2", profiles=["mariadb", "rustfs", "rabbitmq"]),
+            ]
+            secret = "a" * 32
+            logs, commands = [], []
+
+            def fake_ssh(argv, script, append):
+                if "CICT_FILE_BEGIN" in script:
+                    self.assertNotIn("dump /etc/cict", script)
+                    for line in ["CICT_MACHINE_IP=10.1.0.2", "CICT_FILE_BEGIN /srv/.env",
+                                 "MARIADB_PORT=3307", "RABBITMQ_PORT=5673", "RUSTFS_PORT=9010",
+                                 "MARIADB_PASSWORD=" + secret, "RABBITMQ_DEFAULT_PASS=" + "b" * 32,
+                                 "RUSTFS_ACCESS_KEY=" + "c" * 16, "RUSTFS_SECRET_KEY=" + "d" * 32,
+                                 "CICT_FILE_END"]:
+                        append(line)
+                else:
+                    commands.append(script.splitlines()[-1])
+                    if "--app-jar" in commands[-1]:
+                        # 只执行写配置的前置段，不调用真实安装器。
+                        prefix, command = script.rsplit("bash $WORKDIR/bundle/install.sh", 1)
+                        self.assertIn("--db-host 10.1.0.2 --db-port 3307", command)
+                        self.assertIn("--mq-port 5673", command)
+                        self.assertIn("--rustfs-upstream http://10.1.0.2:9010", command)
+                        self.assertNotIn("docker compose up", script)
+                        self.assertNotIn(secret, script)
+                        subprocess.run(["bash"], input="python3 - <<'PY'\n" + prefix.split(
+                            "python3 - <<'PY'\n", 1)[1], text=True, check=True)
+                        append("token link /?token=abcdef1234")
+                        append("db=" + secret)
+                return 0
+
+            def run(_, fn):
+                self.assertEqual(fn(logs.append), 0)
+                return True
+
+            with mock.patch.object(gui.JOB, "start_fn", run), mock.patch.object(remote, "stream_ssh", fake_ssh):
+                result = gui.start_fleet({"machines": machines})
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(len(commands), 2)
+            self.assertIn("--app-jar", commands[-1])
+            self.assertNotIn(secret, str(result) + str(logs))
+            self.assertNotIn("abcdef1234", str(logs))
+            current = gui.target_env(target)
+            self.assertEqual(current["MARIADB_PASSWORD"], secret)
+            self.assertEqual(current["RABBITMQ_DEFAULT_PASS"], "b" * 32)
+            self.assertEqual(current["REDIS_PASSWORD"], "keep")
+            self.assertEqual(current["CICT_PUBLIC_S3_ENDPOINT"], "https://files.example")
+            self.assertEqual(env.stat().st_mode & 0o777, 0o600)
+
+    def test_env_only_save_and_apply_do_not_require_backend(self):
+        with tempfile.TemporaryDirectory() as target:
+            result = gui.Handler.save_config(None, {"target_dir": target, "values": {"COMPOSE_PROFILES": "app"}})
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(gui.target_env(target)["CICT_IMAGE_TAG"], "pending")
+            self.assertIsNone(gui.online_install_options({"app_jar": "/opt/app.jar"}, True, "pending")[0])
+            with mock.patch.object(gui, "compose_validate", return_value=(True, "")), \
+                 mock.patch.object(gui, "run_docker", return_value=(None, "")), \
+                 mock.patch.object(gui.JOB, "start", return_value=True) as start:
+                self.assertTrue(gui.apply_changes(target)["ok"])
+            command = start.call_args.args[0][-1]
+            self.assertIn("up -d redis", command)
+            self.assertIn("--no-deps nginx", command)
+            self.assertNotIn(" cict", command)
+            self.assertNotIn("mariadb", command)
+
+    def test_direct_secrets_are_shared_across_old_and_new_consoles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "secrets.env"
+            path.write_text("DB_PASSWORD=" + "a"*32 + "\nRABBIT_PASSWORD=" + "b"*32 + "\n")
+            with mock.patch.object(gui, "DIRECT_SECRET_FILE", path):
+                saved, _ = gui._direct_secrets()
+                self.assertEqual(saved["db_password"], "a"*32)
+                self.assertEqual(saved["rabbit_password"], "b"*32)
+                script = remote.apply_link_script({"method": "direct-offline", "secrets": {"db_password": "c"*32}})
+                script = script.replace("load(overrides=values)", "load(pathlib.Path('secrets.env'), overrides=values)")
+                shutil.copy(SCRIPTS / "run-online-direct.py", tmp)
+                subprocess.run(["bash"], input=script, text=True, check=True, cwd=tmp)
+                again, changed = gui._direct_secrets()
+                self.assertFalse(changed)
+                self.assertEqual(again, dict(saved, db_password="c"*32))
+
+    def test_direct_acceptance_only_checks_local_services(self):
+        context = engine.InstallContext({"profiles": "app"}, {}, lambda *_: None, lambda *_: None)
+        with mock.patch.object(engine, "run_command") as run, \
+             mock.patch.object(engine, "port_open", return_value=True) as ports, \
+             mock.patch.object(engine.urllib.request, "urlopen") as response:
+            response.return_value.__enter__.return_value.status = 200
+            engine.task_acceptance(context, "acceptance")
+        self.assertEqual({call.args[1] for call in ports.call_args_list}, {6379, 80, 9090})
+        self.assertNotIn("mariadb", str(run.call_args_list))
+        self.assertNotIn("rabbitmq", str(run.call_args_list))
+
+    def test_fleet_preserves_local_admin_bindings_and_custom_entrypoint(self):
+        script = remote.expose_direct_script(["rabbitmq", "rustfs"])
+        self.assertNotIn("0.0.0.0:9001", script)
+        self.assertNotIn('.replace("127.0.0.1", "0.0.0.0")', script)
+        custom = 'ENTRYPOINT ["/usr/local/bin/start.sh"]\n'
+        self.assertEqual(gui.ensure_backend_entrypoint(custom), custom)
+        self.assertNotIn("--spring.datasource.password=", (DEPLOY / "docker-compose.yml").read_text())
 
 
 class RemoteSshTest(unittest.TestCase):

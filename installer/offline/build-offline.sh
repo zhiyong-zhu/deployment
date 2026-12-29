@@ -81,6 +81,10 @@ case "$SUITE" in
 esac
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 FIXED_INSTALL="$REPO_ROOT/deploy/gui/remote-scripts/$INSTALL_BASENAME"
+# 便携控制台中 installer/ 与 remote-scripts/ 同级。
+if [[ -f "$REPO_ROOT/remote-scripts/$INSTALL_BASENAME" ]]; then
+  FIXED_INSTALL="$REPO_ROOT/remote-scripts/$INSTALL_BASENAME"
+fi
 if [[ "$PLAN" -eq 1 ]]; then
   printf 'suite=%s\ncodename=%s\ninstall_script=%s\ntag=%s\nout=%s\n' \
     "$SUITE" "$CODENAME" "$INSTALL_BASENAME" "$TAG" "$OUT_DIR"

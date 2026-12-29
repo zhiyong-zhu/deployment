@@ -163,7 +163,6 @@ services:
           --spring.config.location=optional:classpath:/,optional:classpath:/config/,optional:file:/etc/cict/application.properties \
           --spring.datasource.url="$$SPRING_DATASOURCE_URL" \
           --spring.datasource.username="$$SPRING_DATASOURCE_USERNAME" \
-          --spring.datasource.password="$$SPRING_DATASOURCE_PASSWORD" \
           --spring.datasource.hikari.jdbc-url="$$SPRING_DATASOURCE_URL"
     volumes:
       - ./logs/cict:/data/logs

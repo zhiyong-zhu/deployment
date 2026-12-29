@@ -640,7 +640,8 @@ class DataTransferTest(unittest.TestCase):
         try:
             urllib.request.urlopen(base + "/api/data/kinds", timeout=5)
         except urllib.error.HTTPError as exc:
-            self.assertEqual(exc.code, 401)
+            with exc:
+                self.assertEqual(exc.code, 401)
         else:
             self.fail("缺少令牌时应该拒绝")
 

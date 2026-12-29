@@ -200,7 +200,7 @@ def _optional_path(payload, key, label):
     return _abs_path(raw, label)
 
 
-def plan(payload, deploy_dir, scripts_dir, engine_path):
+def plan(payload, deploy_dir, scripts_dir, engine_path, *, link=None):
     """返回 ok、给人看的 command，以及送到 SSH 标准输入的 script。"""
     os_id = str(payload.get("os") or "").strip()
     method = str(payload.get("method") or "").strip()
@@ -269,6 +269,8 @@ def plan(payload, deploy_dir, scripts_dir, engine_path):
                 syntax = []
             else:
                 pairs = [(_rel, _need(deploy_dir / _rel, _rel)) for _rel in DOCKER_RELATIVE]
+                if Path(engine_path).is_file():
+                    pairs.append(("gui/installer/installer_engine.py", Path(engine_path)))
                 for name in ("direct-profiles.sh", "install-offline-2204.sh", "install-offline-2404.sh", "run-online-direct.py"):
                     pairs.append((f"gui/remote-scripts/{name}", _need(scripts_dir / name, name)))
                 argv = [
@@ -282,7 +284,7 @@ def plan(payload, deploy_dir, scripts_dir, engine_path):
                 syntax = ['  bash -n "$WORKDIR/bundle/install.sh"']
             argv.extend(address_args)
             preview_argv.extend(address_args)
-            if "rabbitmq" in profiles:
+            if "rabbitmq" in profiles and payload.get("expose_mq", True):
                 argv.extend(["--rabbit-bind", "0.0.0.0"])
                 preview_argv.extend(["--rabbit-bind", "0.0.0.0"])
             if app_jar:
@@ -356,6 +358,11 @@ def plan(payload, deploy_dir, scripts_dir, engine_path):
     except FileNotFoundError as exc:
         return _err(str(exc))
 
+    if link and not dry_run:
+        if method == "direct-offline":
+            pairs.append(("run-online-direct.py", _need(scripts_dir / "run-online-direct.py", "run-online-direct.py")))
+        # install.sh 会等待业务端口就绪。第一次启动前就必须把远端凭据交给安装器。
+        invoke.insert(0, apply_link_script(link))
     preview = " ".join(shlex.quote(part) if _needs_quote(part) else part for part in preview_argv)
     script = _remote_script(_pack(pairs) if pairs else "", syntax, invoke, preview)
     summary = f"{OS_LABELS[os_id]} / {METHOD_LABELS[method]} / {profile_text}"
@@ -707,7 +714,7 @@ def redact(text, values):
     for value in values:
         if value and len(str(value)) >= 8:
             out = out.replace(str(value), "[已隐藏]")
-    return out
+    return re.sub(r"([?&]token=)[^&\s]+", r"\1[已隐藏]", out)
 
 
 def _root_script(body):
@@ -719,13 +726,19 @@ set -euo pipefail
 """
 
 
-def discover_script(target_dir):
-    """在下游打印 IP 和密码文件正文。调用方只把不含密码的行写进任务日志。"""
+def discover_script(target_dir, method=None):
+    """按部署方式读取 IP、应用凭据和映射端口，调用方只记录公开信息。"""
     target = str(target_dir or "/data/app/cict-docker").rstrip("/")
     env_path, err = _abs_path(target + "/.env", "部署目录")
     if err:
         env_path = "/data/app/cict-docker/.env"
     quoted_env = shlex.quote(env_path)
+    paths = ["/etc/cict/secrets.env", "/etc/cict/cict.conf", "/etc/default/rustfs"]
+    if method == "docker":
+        paths = [quoted_env]
+    elif method is None:
+        paths.append(quoted_env)
+    dumps = "\n".join("dump " + path for path in paths)
     return _root_script(f"""
 ip=""
 for cand in $(hostname -I 2>/dev/null || true); do
@@ -738,16 +751,14 @@ printf 'CICT_MACHINE_IP=%s\\n' "$ip"
 dump() {{
   printf 'CICT_FILE_BEGIN %s\\n' "$1"
   if [[ -f "$1" ]]; then
-    cat -- "$1"
+    # 仅回传应用所需的字段，不读取 root、管理账号和控制台令牌。
+    awk -F= '/^(CICT_DATABASE_PASSWORD|MARIADB_PASSWORD|RABBITMQ_APP_PASSWORD|RABBITMQ_DEFAULT_PASS|RUSTFS_ACCESS_KEY|RUSTFS_SECRET_KEY|RUSTFS_SECRET|MARIADB_PORT|RABBITMQ_PORT|RUSTFS_PORT)=/' "$1"
   else
     printf 'CICT_FILE_MISSING\\n'
   fi
   printf '%s\\n' CICT_FILE_END
 }}
-dump /etc/cict/secrets.env
-dump /etc/cict/cict.conf
-dump /etc/default/rustfs
-dump {quoted_env}
+{dumps}
 """)
 
 
@@ -784,7 +795,7 @@ def parse_discover_output(lines):
     return {"ip": ip, "secrets": secrets, "source": source, "public": public, "files": files}
 
 
-def resolve_endpoints(machines, ips):
+def resolve_endpoints(machines, ips, ports=None):
     """根据每台机器的组件和识别到的 IP，算出 app 要连的地址。
 
     同一台 Docker 用 compose 服务名；同一台直装用 127.0.0.1；
@@ -821,7 +832,7 @@ def resolve_endpoints(machines, ips):
         if not ip:
             return None, None
         remote.append(component)
-        return ip, port
+        return ip, (ports or {}).get(src, {}).get(component, port)
 
     db_host, db_port = locate("mariadb", "mariadb", "127.0.0.1", "3306")
     if not db_host:
@@ -830,18 +841,19 @@ def resolve_endpoints(machines, ips):
     if not mq_host:
         return None, "没有识别到装 RabbitMQ 那台机器的 IP"
     rust_src = providers["rustfs"]
+    rust_port = (ports or {}).get(rust_src, {}).get("rustfs", "9000")
     if rust_src == app_index:
         rustfs = "http://rustfs:9000" if app.get("method") == "docker" else "http://127.0.0.1:9000"
     else:
         rust_ip = first_ipv4(ips.get(rust_src) or "")
         if not rust_ip:
             return None, "没有识别到装 RustFS 那台机器的 IP"
-        rustfs = f"http://{rust_ip}:9000"
+        rustfs = f"http://{rust_ip}:{rust_port}"
         remote.append("rustfs")
     public = ""
     rust_ip = first_ipv4(ips.get(rust_src) or "")
     if rust_ip:
-        public = f"http://{rust_ip}:9000"
+        public = f"http://{rust_ip}:{rust_port}"
     return {
         "app_index": app_index,
         "providers": providers,
@@ -911,14 +923,14 @@ if "mariadb" in want:
 if "rabbitmq" in want:
     path = pathlib.Path("/etc/rabbitmq/rabbitmq.conf")
     if path.is_file():
-        path.write_text(path.read_text(encoding="utf-8").replace("127.0.0.1", "0.0.0.0"), encoding="utf-8")
+        path.write_text(path.read_text(encoding="utf-8").replace("127.0.0.1:5672", "0.0.0.0:5672"), encoding="utf-8")
     subprocess.run(["systemctl", "restart", "rabbitmq-server"], check=True)
     print("RabbitMQ 已监听 0.0.0.0")
 if "rustfs" in want:
     path = pathlib.Path("/etc/default/rustfs")
     if path.is_file():
         text = path.read_text(encoding="utf-8")
-        text = text.replace("127.0.0.1:9000", "0.0.0.0:9000").replace("127.0.0.1:9001", "0.0.0.0:9001")
+        text = text.replace("127.0.0.1:9000", "0.0.0.0:9000")
         path.write_text(text, encoding="utf-8")
     subprocess.run(["systemctl", "restart", "rustfs"], check=True)
     print("RustFS 已监听 0.0.0.0")
@@ -928,126 +940,41 @@ PY
 
 
 def apply_link_script(link):
-    """把识别到的地址和读回的密码写到装 app 的机器。脚本正文只放 base64，任务日志不记录它。"""
-    secrets = dict(link.get("secrets") or {})
-    for key, value in secrets.items():
-        if not _SECRET_VALUE_RE.fullmatch(str(value)):
-            raise ValueError("读回的密码含有不能写入配置的字符，已停止，没有把密码写进日志")
-    payload = {
-        "method": link.get("method") or "",
-        "target_dir": link.get("target_dir") or "/data/app/cict-docker",
-        "endpoints": link.get("endpoints") or {},
-        "secrets": secrets,
-        "public_s3": link.get("public_s3") or "",
-    }
-    blob = base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii")
-    return _root_script(f"""
-export CICT_LINK_B64={shlex.quote(blob)}
-python3 - <<'PY'
-import base64, json, os, pathlib, subprocess, sys
-spec = json.loads(base64.b64decode(os.environ.pop("CICT_LINK_B64")))
-method = spec["method"]
-target = spec["target_dir"]
-endpoints = spec.get("endpoints") or {{}}
-secrets = spec.get("secrets") or {{}}
-public_s3 = spec.get("public_s3") or ""
-
-def upsert(path, mapping):
-    file = pathlib.Path(path)
-    lines = file.read_text(encoding="utf-8").splitlines() if file.is_file() else []
-    out, seen = [], set()
-    for line in lines:
-        if "=" in line and not line.startswith("#"):
-            key = line.split("=", 1)[0]
-            if key in mapping and mapping[key] != "":
-                out.append(key + "=" + mapping[key])
-                seen.add(key)
-                continue
-        out.append(line)
-    for key, value in mapping.items():
-        if key not in seen and value != "":
-            out.append(key + "=" + value)
-    file.parent.mkdir(parents=True, exist_ok=True)
-    file.write_text("\\n".join(out) + "\\n", encoding="utf-8")
-    os.chmod(file, 0o600)
-
-if method == "docker":
-    mapping = {{}}
-    if endpoints.get("db_host"):
-        mapping["CICT_DB_HOST"] = endpoints["db_host"]
-        mapping["CICT_DB_PORT"] = endpoints.get("db_port") or "3306"
-    if endpoints.get("mq_host"):
-        mapping["CICT_MQ_HOST"] = endpoints["mq_host"]
-        mapping["CICT_MQ_PORT"] = endpoints.get("mq_port") or "5672"
-    if endpoints.get("rustfs_upstream"):
-        mapping["CICT_RUSTFS_UPSTREAM"] = endpoints["rustfs_upstream"]
-    if secrets.get("db_password"):
-        mapping["MARIADB_PASSWORD"] = secrets["db_password"]
-    if secrets.get("rabbit_password"):
-        mapping["RABBITMQ_DEFAULT_PASS"] = secrets["rabbit_password"]
-    if secrets.get("rustfs_access"):
-        mapping["RUSTFS_ACCESS_KEY"] = secrets["rustfs_access"]
-    if secrets.get("rustfs_secret"):
-        mapping["RUSTFS_SECRET_KEY"] = secrets["rustfs_secret"]
-    if public_s3:
-        mapping["CICT_PUBLIC_S3_ENDPOINT"] = public_s3
-    env_path = pathlib.Path(target) / ".env"
-    upsert(env_path, mapping)
-    conf = pathlib.Path(target) / "nginx" / "conf.d" / "cict.conf"
-    upstream = mapping.get("CICT_RUSTFS_UPSTREAM") or ""
-    if conf.is_file() and upstream:
-        text = conf.read_text(encoding="utf-8").replace("__CICT_RUSTFS_UPSTREAM__", upstream)
-        import re
-        text, _ = re.subn(r"(?m)^(\\s*set\\s+\\$rustfs_s3\\s+)\\S+;", lambda m: m.group(1) + upstream + ";", text, count=1)
-        conf.write_text(text, encoding="utf-8")
-        print("已更新 Nginx 的 RustFS 上游")
-    result = subprocess.run(["docker", "compose", "--project-directory", target, "up", "-d"], check=False)
-    if result.returncode != 0:
-        sys.exit(result.returncode)
-    print("已把地址和密码写入部署目录 .env，并重新加载容器")
+    """在安装命令之前写入跨机凭据。只通过 SSH 标准输入传递，命令预览不含此段。"""
+    values = link.get("secrets") or {}
+    for key, value in values.items():
+        pattern = r"[A-Za-z0-9]{16,64}" if key == "rustfs_access" else _SECRET_VALUE_RE
+        if not re.fullmatch(pattern, str(value)):
+            raise ValueError("读回的凭据格式不合法，未写入配置")
+    blob = base64.b64encode(json.dumps(link).encode("utf-8")).decode("ascii")
+    return f"""python3 - <<'PY'
+import base64, json, os, pathlib, runpy
+spec = json.loads(base64.b64decode("{blob}"))
+values = spec["secrets"]
+if spec["method"] == "docker":
+    # install.sh 会补全 .env 中缺少的键，地址仍由 --db-host 等参数写入。
+    path = pathlib.Path(spec["target_dir"]) / ".env"
+    keys = {{"db_password": "MARIADB_PASSWORD", "rabbit_password": "RABBITMQ_DEFAULT_PASS",
+            "rustfs_access": "RUSTFS_ACCESS_KEY", "rustfs_secret": "RUSTFS_SECRET_KEY"}}
+    updates = {{keys[k]: v for k, v in values.items()}}
+    lines = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
+    # 保留用户配置的反向代理域名。
+    if spec.get("public_s3") and not any(line.startswith("CICT_PUBLIC_S3_ENDPOINT=") and
+                                        line.split("=", 1)[1].strip() for line in lines):
+        updates["CICT_PUBLIC_S3_ENDPOINT"] = spec["public_s3"]
+    if updates:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lines = [line for line in lines if line.partition("=")[0] not in updates]
+        lines.extend(k + "=" + v for k, v in updates.items())
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "w") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write("\\n".join(lines) + "\\n")
 else:
-    mapping = {{}}
-    if secrets.get("db_password"):
-        mapping["CICT_DATABASE_PASSWORD"] = secrets["db_password"]
-    if secrets.get("rabbit_password"):
-        mapping["RABBITMQ_APP_PASSWORD"] = secrets["rabbit_password"]
-    if secrets.get("rabbit_admin"):
-        mapping["RABBITMQ_ADMIN_PASSWORD"] = secrets["rabbit_admin"]
-    if secrets.get("rustfs_access"):
-        mapping["RUSTFS_ACCESS_KEY"] = secrets["rustfs_access"]
-    if secrets.get("rustfs_secret"):
-        mapping["RUSTFS_SECRET_KEY"] = secrets["rustfs_secret"]
-    if mapping:
-        upsert("/etc/cict/cict.conf", mapping)
-        upsert("/etc/cict/secrets.env", mapping)
-    props = pathlib.Path("/etc/cict/application.properties")
-    if props.is_file() and endpoints:
-        text = props.read_text(encoding="utf-8")
-        repls = {{}}
-        if endpoints.get("db_host"):
-            repls["spring.datasource.url="] = "spring.datasource.url=jdbc:mariadb://%s:%s/cict" % (
-                endpoints["db_host"], endpoints.get("db_port") or "3306")
-        if endpoints.get("mq_host"):
-            repls["spring.rabbitmq.host="] = "spring.rabbitmq.host=" + endpoints["mq_host"]
-            repls["spring.rabbitmq.port="] = "spring.rabbitmq.port=" + (endpoints.get("mq_port") or "5672")
-        if endpoints.get("rustfs_upstream"):
-            repls["pike.file.s3.endpoint="] = "pike.file.s3.endpoint=" + endpoints["rustfs_upstream"]
-        out = []
-        for line in text.splitlines():
-            for prefix, new in repls.items():
-                if line.startswith(prefix):
-                    line = new
-                    break
-            out.append(line)
-        props.write_text("\\n".join(out) + "\\n", encoding="utf-8")
-        print("已更新应用配置里的数据库、队列和 RustFS 地址")
-    if pathlib.Path("/etc/systemd/system/cict.service").is_file():
-        subprocess.run(["systemctl", "restart", "cict"], check=False)
-        print("已重启应用")
-print("密码已写到装 app 的机器，日志不含密码")
+    # 直装的 load_secrets 需要完整文件，不能只写远端提供的几项。
+    load = runpy.run_path("run-online-direct.py")["load_or_create_direct_secrets"]
+    load(overrides=values)
 PY
-unset CICT_LINK_B64
-""")
+"""
 
 
 def _prepare_machine(raw, index):
@@ -1060,6 +987,9 @@ def _prepare_machine(raw, index):
     if err:
         return None, f"第 {index + 1} 台：{err}"
     payload["profiles"] = profiles
+    if "app" not in profiles:
+        for field in ("app_jar", "frontend", "tag"):
+            payload.pop(field, None)
     method = str(payload.get("method") or "").strip()
     if method not in METHOD_LABELS:
         return None, f"第 {index + 1} 台：请选择安装方式：离线直装、在线直装或 Docker"
@@ -1082,10 +1012,15 @@ def plan_fleet(body, deploy_dir, scripts_dir, engine_path):
     dry = _as_bool((body or {}).get("dry_run"))
     prepared = []
     providers = {}
+    hosts = set()
     for index, raw in enumerate(incoming):
         payload, err = _prepare_machine(raw, index)
         if err:
             return _err(err)
+        host = (str(payload.get("host") or "").strip().lower(), payload["port"])
+        if host in hosts:
+            return _err(f"第 {index + 1} 台的 SSH 地址重复，请在同一条机器记录中勾选组件")
+        hosts.add(host)
         for name in payload["profiles"]:
             if name in providers:
                 return _err(f"{name} 只能装在一台机器上")
@@ -1097,6 +1032,8 @@ def plan_fleet(body, deploy_dir, scripts_dir, engine_path):
         missing = [name for name in _LINK_COMPONENTS if name not in providers]
         if missing:
             return _err("装 app 时清单里要有 " + "、".join(missing) + "。可以勾在同一台，不用手填地址")
+    for index, machine in enumerate(prepared):
+        machine["expose_mq"] = app_index is not None and index != app_index
     shape = [
         {"profiles": item["profiles"], "method": item["method"], "host": item.get("host")}
         for item in prepared
@@ -1125,6 +1062,7 @@ def plan_fleet(body, deploy_dir, scripts_dir, engine_path):
                 "rustfs_upstream": local_endpoints["rustfs_upstream"],
             })
         elif index == app_index and cross:
+            payload.pop("db_host", None)
             payload["link_later"] = True
         planned = plan(payload, deploy_dir, scripts_dir, engine_path)
         if not planned["ok"]:

@@ -206,13 +206,13 @@ SQL
 }
 
 expose_rabbitmq() {
-  sed -i 's/127\.0\.0\.1/0.0.0.0/g' /etc/rabbitmq/rabbitmq.conf
+  sed -i 's/127\.0\.0\.1:5672/0.0.0.0:5672/g' /etc/rabbitmq/rabbitmq.conf
   systemctl restart rabbitmq-server
   log "RabbitMQ 已监听 0.0.0.0。请在防火墙上限制来源。"
 }
 
 expose_rustfs() {
-  sed -i 's/127\.0\.0\.1/0.0.0.0/g' /etc/default/rustfs
+  sed -i 's/127\.0\.0\.1:9000/0.0.0.0:9000/g' /etc/default/rustfs
   systemctl restart rustfs
   log "RustFS 已监听 0.0.0.0。请在防火墙上限制来源。"
 }
@@ -260,14 +260,14 @@ command -v openssl >/dev/null 2>&1 || die "生成密码需要 openssl"
 load_secrets
 if profile_on mariadb; then
   install_mariadb
-  expose_mariadb
+  if ! profile_on app; then expose_mariadb; fi
 fi
 if profile_on app; then
   install_redis
 fi
 if profile_on rabbitmq; then
   install_rabbitmq
-  expose_rabbitmq
+  if ! profile_on app; then expose_rabbitmq; fi
 fi
 if profile_on app; then
   install_jdk
@@ -275,7 +275,7 @@ if profile_on app; then
 fi
 if profile_on rustfs; then
   install_rustfs
-  expose_rustfs
+  if ! profile_on app; then expose_rustfs; fi
 fi
 if profile_on app; then
   write_backend_files

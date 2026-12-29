@@ -34,7 +34,18 @@ log() { printf '[install] %s\n' "$*"; }
 die() { log "错误: $*" >&2; exit 1; }
 
 copy_gui_extra() {
-  local src="$1"
+  local src="$1" engine_root="$1/installer"
+  if [[ ! -f "$engine_root/installer_engine.py" && "$ONLINE" -eq 1 ]]; then
+    engine_root="$DEPLOY_DIR/../installer"
+  fi
+  if [[ -f "$engine_root/installer_engine.py" ]]; then
+    mkdir -p "$CONSOLE_DIR/gui/installer/offline"
+    install -m 0644 "$engine_root/installer_engine.py" "$CONSOLE_DIR/gui/installer/"
+    if [[ -f "$engine_root/offline/build-offline.sh" ]]; then
+      install -m 0755 "$engine_root/offline/"{build-offline.sh,install-offline.sh} "$CONSOLE_DIR/gui/installer/offline/"
+      install -m 0644 "$engine_root/offline/"{packages.sh,README.md} "$CONSOLE_DIR/gui/installer/offline/"
+    fi
+  fi
   if [[ -f "$src/remote_install.py" ]]; then
     install -m 0644 "$src/remote_install.py" "$CONSOLE_DIR/gui/remote_install.py"
   fi
@@ -115,7 +126,7 @@ usage() {
   --rabbit-bind ADDR
                     写入 RABBITMQ_BIND_ADDRESS。别的机器要连这台队列时填 0.0.0.0
   --online          在线模式。--app-jar / --frontend 均可选：都不提供时只装 Docker 与
-                    本机 profile 里的依赖服务，不启动后端和 Nginx；补应用包后带参数重跑即可
+                    本机所选组件。含 app 时启动 Redis 和 Nginx，缺少前端时显示示例页
   --docker-apt-mirror BASE  指定 Docker apt 源基地址（如 https://mirrors.aliyun.com/docker-ce）。
                            默认自动探测：官方 → 阿里云 → 中科大 → 清华，用第一个可达的源
   --registry-mirror URL    Docker 镜像加速器，可多次传入。默认自动探测：Docker Hub 直连可用则
@@ -152,6 +163,11 @@ done
 CONSOLE_DIR="/data/app/cict-ops"
 CONSOLE_TOKEN=""
 install_console() {
+  if [[ "$SCRIPT_DIR" == "$CONSOLE_DIR/bundle" && -f "$CONSOLE_DIR/gui/console.env" ]]; then
+    # 常驻控制台发起安装时，源文件与目标文件相同，也不能重启正在执行任务的服务。
+    CONSOLE_TOKEN="$(grep -E '^SERVER_TOKEN=' "$CONSOLE_DIR/gui/console.env" | cut -d= -f2-)"
+    return 0
+  fi
   log "安装运维控制台到 ${CONSOLE_DIR} ..."
   mkdir -p "$CONSOLE_DIR"/gui "$CONSOLE_DIR"/bundle \
            "$CONSOLE_DIR"/cict "$CONSOLE_DIR"/nginx/conf.d "$CONSOLE_DIR"/mariadb
@@ -202,14 +218,6 @@ WantedBy=multi-user.target
 UNIT
   systemctl daemon-reload
   systemctl enable cict-ops >/dev/null 2>&1 || log "警告: cict-ops 开机自启设置失败"
-  # 从控制台自身目录运行（本函数正被 cict-ops 服务进程调起）时严禁重启服务：
-  # restart 会杀掉整个 cgroup，连同正在执行的本安装进程一起终止
-  case "$SCRIPT_DIR" in
-    "$CONSOLE_DIR"/*)
-      log "控制台文件已更新（服务保持运行，下次重启 cict-ops 后加载新版）"
-      return 0
-      ;;
-  esac
   if systemctl is-active --quiet cict-ops; then
     systemctl restart cict-ops
     sleep 2
@@ -267,8 +275,8 @@ if [[ "$CONSOLE_ONLY" -eq 1 ]]; then
 访问地址: http://127.0.0.1:8788/?token=${CONSOLE_TOKEN}
 远程先建隧道: ssh -L 8788:127.0.0.1:8788 <用户>@<服务器IP>
 后续步骤 : 全部在浏览器里完成——
-  ① 概览查看状态；② 配置填参数并保存 .env；
-  ③ 部署页的 JAR 和前端可以留空，先装环境；要上业务再补 JAR、前端和版本号
+  在「变更」页配置并保存 .env，在「部署」页执行安装，到「运行」页查看状态。
+  JAR 和前端可以留空，先装环境。部署业务时再补 JAR、前端和版本号。
 令牌文件 : $CONSOLE_DIR/gui/console.env （重装保留；忘记时查看该文件）
 =======================================================
 EOF
@@ -593,14 +601,14 @@ if [[ "$ONLINE" -eq 1 ]] && profile_enabled app && [[ -z "${SRC_HTML:-}" ]] \
 <html lang="zh"><head><meta charset="utf-8"><title>CICT 环境已就绪</title>
 <style>body{font-family:system-ui,"PingFang SC","Microsoft YaHei",sans-serif;margin:48px auto;max-width:640px;color:#1f2937;line-height:1.7}h1{font-size:22px}</style>
 </head><body>
-<h1>环境已装好，业务还没放上来</h1>
-<p>这是示例页，不是正式前端。MariaDB、Redis、RabbitMQ、RustFS 和 Nginx 已安装。业务容器没有启动。</p>
-<p>补上后端 JAR 和前端 zip 后，用同一条安装命令重跑，就会换成正式页面并启动业务。</p>
+<h1>环境已装好，等待部署前端</h1>
+<p>Nginx 已启动。当前显示示例页，正式前端尚未部署。</p>
+<p>请在运维控制台上传前端 zip 或用 --frontend 重新安装。</p>
 </body></html>
 EOF
   chmod a+rX "$TARGET_DIR/nginx/html" "$TARGET_DIR/nginx/html/index.html"
   EXAMPLE_PAGE=1
-  log "未提供前端，已写入示例页。业务容器不会启动。"
+  log "未提供前端，已写入示例页。"
 fi
 if [[ "$ONLINE" -eq 1 && -n "${FRONTEND_TMP:-}" && "$FRONTEND_TMP" != "$FRONTEND" ]]; then
   rm -rf "$FRONTEND_TMP"
@@ -616,6 +624,7 @@ fi
 if [[ ! -f "$TARGET_DIR/.env" || "$FORCE_ENV" -eq 1 ]]; then
   command -v openssl >/dev/null 2>&1 || die "生成随机密码需要 openssl"
   log "生成随机密码并写入 .env ..."
+  old_umask="$(umask)"
   umask 077
   : > "$TARGET_DIR/.env"
   while IFS= read -r line; do
@@ -630,6 +639,7 @@ if [[ ! -f "$TARGET_DIR/.env" || "$FORCE_ENV" -eq 1 ]]; then
     printf '%s\n' "$line" >> "$TARGET_DIR/.env"
   done < "$SRC/.env.example"
   chmod 600 "$TARGET_DIR/.env"
+  umask "$old_umask"
   log "密码仅保存在 $TARGET_DIR/.env（权限 600），请立即备份到密码管理系统"
 else
   if [[ "$SKIP_TAG_SYNC" -eq 1 ]]; then
@@ -844,7 +854,7 @@ fi
 # 离线模式镜像已在第 2 步 docker load 载入，在线模式刚拉取完成。
 # 没有可用后端时仍启动 Redis 和 Nginx，不启动业务容器 cict。
 apply_rustfs_upstream
-if profile_enabled app && [[ "$HAVE_BACKEND" -eq 1 || "$EXAMPLE_PAGE" -eq 1 || -n "${SRC_HTML:-}" || -f "$TARGET_DIR/nginx/html/index.html" ]]; then
+if profile_enabled app; then
   log "校验 Nginx 语法..."
   docker compose run --rm --no-deps nginx nginx -t
 fi
@@ -869,7 +879,7 @@ docker compose up -d "${START_SERVICES[@]}"
 if profile_enabled app && [[ "$HAVE_BACKEND" -eq 1 ]]; then
   docker compose up -d --force-recreate nginx
 elif profile_enabled app; then
-  docker compose up -d --no-deps nginx
+  docker compose up -d --no-deps --force-recreate nginx
 fi
 
 EXPECT_CONTAINERS=()
@@ -1011,7 +1021,6 @@ RUSTFS_PORT_V="$(env_val RUSTFS_PORT)"; RUSTFS_PORT_V="${RUSTFS_PORT_V:-9000}"
     else
       echo "Nginx         : http://${SERVER_IP:-<服务器IP>}:${NGINX_PORT}"
     fi
-    echo "已安装        : MariaDB、Redis、RabbitMQ、RustFS、Nginx"
     echo "下一步补应用包（会保留本次 .env、示例页以外的已有前端，以及数据卷）:"
     echo "  sudo ./install.sh --online --app-jar <jar> --frontend <zip或目录> --tag <唯一版本号>"
   fi

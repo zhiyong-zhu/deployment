@@ -708,15 +708,27 @@ def task_backend(context: InstallContext, task_id: str) -> None:
 
 
 def task_acceptance(context: InstallContext, task_id: str) -> None:
-    services = ("mariadb", "redis", "rabbitmq-server", "nginx", "rustfs", "cict")
+    # 拆机部署时，外部依赖不应按本机 systemd 服务或本机端口验收。
+    profiles = parse_direct_profiles(context.config.get("profiles")) or set(DIRECT_PROFILE_NAMES)
+    checks = {
+        "mariadb": ("mariadb", (3306,)),
+        "rabbitmq-server": ("rabbitmq", (5672, 15672)),
+        "rustfs": ("rustfs", (9000, 9001)),
+        "redis": ("app", (6379,)),
+        "nginx": ("app", (80,)),
+        "cict": ("app", (9090,)),
+    }
+    services = [name for name, (profile, _) in checks.items() if profile in profiles]
     for index, service in enumerate(services, 1):
         run_command(context, task_id, ["systemctl", "is-active", "--quiet", service])
         context.log(task_id, f"服务正常: {service}", "success")
         context.progress(task_id, index * 70 // len(services), f"检查 {service}")
     run_command(context, task_id, ["/data/app/redis/bin/redis-cli", "ping"])
-    run_command(context, task_id, ["mariadb", "--protocol=socket", "-Nse", "SELECT 1;"])
-    run_command(context, task_id, ["rabbitmq-diagnostics", "-q", "ping"])
-    for port in (80, 3306, 5672, 6379, 9000, 9001, 9090, 15672):
+    if "mariadb" in profiles:
+        run_command(context, task_id, ["mariadb", "--protocol=socket", "-Nse", "SELECT 1;"])
+    if "rabbitmq" in profiles:
+        run_command(context, task_id, ["rabbitmq-diagnostics", "-q", "ping"])
+    for port in (port for service in services for port in checks[service][1]):
         if not port_open("127.0.0.1", port):
             raise InstallError(f"验收失败：端口 {port} 未监听")
     context.progress(task_id, 90, "检查 Web 首页")

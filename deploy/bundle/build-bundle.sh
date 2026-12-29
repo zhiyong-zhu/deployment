@@ -118,6 +118,8 @@ install -m 0755 "$SCRIPT_DIR/install.sh" "$BUNDLE_DIR/install.sh"
 if [[ -f "$DEPLOY_DIR/gui/deploy-gui.py" ]]; then
   install -m 0755 "$DEPLOY_DIR/gui/deploy-gui.py" "$BUNDLE_DIR/deploy-gui.py"
 fi
+mkdir -p "$BUNDLE_DIR/installer"
+install -m 0644 "$DEPLOY_DIR/../installer/installer_engine.py" "$BUNDLE_DIR/installer/"
 if [[ -f "$DEPLOY_DIR/gui/remote_install.py" ]]; then
   install -m 0644 "$DEPLOY_DIR/gui/remote_install.py" "$BUNDLE_DIR/remote_install.py"
 fi

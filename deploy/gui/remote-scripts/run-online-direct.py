@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""在下游 Ubuntu 24.04 上按勾选组件跑现有的在线直装。不新写 apt 源。"""
+"""在下游 Ubuntu 22.04 / 24.04 上按勾选组件跑现有的在线直装。不新写 apt 源。"""
 import argparse
 import importlib.util
 import os
+import re
 import secrets
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -29,36 +31,43 @@ def parse_kv(text):
     return values
 
 
-def load_or_create_direct_secrets(path=DIRECT_SECRET_FILE):
-    """沿用 /etc/cict/secrets.env；缺的项才生成。不把密码打印出来。"""
-    existing = parse_kv(path.read_text(encoding="utf-8")) if path.is_file() else {}
+def load_or_create_direct_secrets(path=DIRECT_SECRET_FILE, overrides=None):
+    """沿用直装或旧控制台的凭据，只替换本次跨机部署提供的项。"""
+    saved = parse_kv(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    previous = {}
+    for source in (path.with_name("cict.conf"), path.parent.parent / "default" / "rustfs"):
+        if source.is_file():
+            previous.update(parse_kv(source.read_text(encoding="utf-8")))
+    aliases = {
+        "CICT_DATABASE_PASSWORD": "DB_PASSWORD",
+        "RABBITMQ_APP_PASSWORD": "RABBIT_PASSWORD",
+        "RABBITMQ_ADMIN_PASSWORD": "RABBIT_ADMIN_PASSWORD",
+        "RUSTFS_SECRET_KEY": "RUSTFS_SECRET",
+    }
+    supplied = dict(overrides or {})
+    if "rustfs_access" in supplied:
+        supplied["rustfs_access_key"] = supplied.pop("rustfs_access")
     file_map = {}
     engine_map = {}
-    created = not path.is_file()
-    for file_key, engine_key, nbytes in _SECRET_FIELDS:
-        current = existing.get(file_key, "")
-        if current:
-            engine_map[engine_key] = current
-            file_map[file_key] = current
-        else:
-            created = True
-            value = secrets.token_hex(nbytes)
-            engine_map[engine_key] = value
-            file_map[file_key] = value
+    for key, engine_key, nbytes in _SECRET_FIELDS:
+        value = (supplied.get(engine_key) or saved.get(key) or saved.get(aliases.get(key))
+                 or previous.get(key) or secrets.token_hex(nbytes))
+        pattern = r"[A-Za-z0-9]{16,64}" if key == "RUSTFS_ACCESS_KEY" else r"[A-Za-z0-9._!@#%+=:-]{16,128}"
+        if not re.fullmatch(pattern, value):
+            raise ValueError(f"{key} 格式不合法，请检查直装凭据文件")
+        engine_map[engine_key] = file_map[key] = value
     if engine_map["rabbit_password"] == engine_map["rabbit_admin_password"]:
-        engine_map["rabbit_admin_password"] = secrets.token_hex(24)
-        file_map["RABBITMQ_ADMIN_PASSWORD"] = engine_map["rabbit_admin_password"]
-        created = True
-    if created:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        lines = ["# CICT 直装密码。请备份。不要提交，也不要抄进安装报告。"]
-        lines.extend(f"{file_key}={file_map[file_key]}" for file_key, _engine_key, _nbytes in _SECRET_FIELDS)
-        temporary = path.with_name(path.name + ".tmp")
-        temporary.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        os.chmod(temporary, 0o600)
-        os.replace(temporary, path)
-        os.chmod(path, 0o600)
-    return engine_map, created
+        raise ValueError("RabbitMQ 应用和管理账号密码不能相同")
+    changed = any(saved.get(k) != v for k, v in file_map.items())
+    if changed:
+        path.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as tmp:
+            tmp.write("# CICT 直装密码。请备份，不要提交或抄进安装报告。\n")
+            for key, value in file_map.items():
+                tmp.write(f"{key}={value}\n")
+        os.replace(tmp.name, path)
+    os.chmod(path, 0o600)
+    return engine_map, changed
 
 
 def load_engine():
@@ -73,7 +82,7 @@ def load_engine():
 
 
 def main():
-    parser = argparse.ArgumentParser(description="按组件执行 Ubuntu 24.04 在线直装")
+    parser = argparse.ArgumentParser(description="按组件执行 Ubuntu 22.04 / 24.04 在线直装")
     parser.add_argument("--profiles", required=True)
     parser.add_argument("--db-host", default="127.0.0.1")
     parser.add_argument("--db-port", default="3306")
@@ -118,7 +127,11 @@ def main():
 
     engine = load_engine()
     deploy_app = bool(args.app_jar and args.frontend)
-    secret_values, created = load_or_create_direct_secrets()
+    try:
+        secret_values, created = load_or_create_direct_secrets()
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     print("密码文件: /etc/cict/secrets.env" + ("（本次新建）" if created else "（沿用已有）"))
     config = {
         "server_name": engine.clean_label(args.server_name or "cict-server"),
@@ -182,7 +195,7 @@ def main():
         except engine.InstallError as exc:
             print(str(exc), file=sys.stderr)
             return 1
-    print("Ubuntu 24.04 在线直装完成。")
+    print("Ubuntu 22.04 / 24.04 在线直装完成。")
     return 0
 
 

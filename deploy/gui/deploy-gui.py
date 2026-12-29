@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """CICT 运维控制台（Web UI，部署向导的常驻升级版）。
 
-单文件、仅依赖 Python 3 标准库（Ubuntu 24.04 自带 python3，离线可用）。
+仅依赖 Python 3 标准库（Ubuntu 24.04 自带 python3，离线可用）。
 - 部署：浏览器中编辑配置/密码 → 调用 install.sh 完成安装/升级（引擎逻辑不复制）
 - 运维：概览/改配置一键应用（docker compose up -d）/服务独立启停重启/前后端独立升级/看日志
 - 数据：分别导出/导入 MariaDB、Redis 持久化、RabbitMQ 持久化、RustFS 桶 pike
@@ -23,9 +23,11 @@ import io
 import json
 import os
 import re
+import runpy
 import secrets
 import shutil
 import socket
+import sys
 import subprocess
 import tarfile
 import tempfile
@@ -905,7 +907,8 @@ def apply_changes(target_dir):
     restart_cict = False
     props = Path(target_dir) / "cict" / "application.properties"
     proc = None
-    if "app" in profiles:
+    env_only = "app" in profiles and not (Path(target_dir) / "cict" / "app.jar").is_file()
+    if "app" in profiles and not env_only:
         proc, _ = run_docker(["inspect", "-f", "{{.State.StartedAt}}", "cict-app"])
     if "app" in profiles and props.is_file() and proc and proc.returncode == 0 and proc.stdout.strip():
         try:
@@ -914,6 +917,9 @@ def apply_changes(target_dir):
         except ValueError:
             restart_cict = False
     script = "docker compose up -d"
+    if env_only:
+        services = [name for name in ("mariadb", "rabbitmq", "rustfs") if name in profiles]
+        script += " " + " ".join(services + ["redis"]) + " && docker compose up -d --no-deps nginx"
     if restart_cict:
         script += " && docker compose restart cict"
     script += " && docker compose ps"
@@ -962,9 +968,8 @@ def ensure_backend_entrypoint(text):
     """换 jar 重建镜像时，让 /etc/cict/application.properties 压过 jar 内的数据库地址。"""
     if "optional:file:/etc/cict/application.properties" in text and "spring.config.location" in text:
         return text
-    if re.search(r"^ENTRYPOINT\s+\[", text, flags=re.M):
-        return re.sub(r"^ENTRYPOINT\s+\[.*\]\s*$", BACKEND_ENTRYPOINT, text, count=1, flags=re.M)
-    return text.rstrip() + "\n" + BACKEND_ENTRYPOINT + "\n"
+    old = 'ENTRYPOINT ["java", "-jar", "/app/app.jar", "--spring.config.additional-location=/etc/cict/application.properties"]'
+    return text.replace(old, BACKEND_ENTRYPOINT, 1)
 
 
 def upgrade_backend(target_dir, temp_path, new_tag=""):
@@ -978,15 +983,20 @@ def upgrade_backend(target_dir, temp_path, new_tag=""):
         return {"ok": False, "error": "找不到 cict/application.properties，换 JAR 后无法使用其中的数据库地址"}
     if not zipfile.is_zipfile(temp_path):
         return {"ok": False, "error": "不是有效的 JAR 文件（zip 结构校验失败）"}
-    dockerfile.write_text(ensure_backend_entrypoint(dockerfile.read_text(encoding="utf-8")), encoding="utf-8")
+    if new_tag and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", new_tag):
+        return {"ok": False, "error": "非法版本标签，未替换 JAR"}
+    if DATA_LOCK.locked() or JOB.running:
+        return {"ok": False, "error": "已有任务在运行，未替换 JAR"}
+    original = dockerfile.read_text(encoding="utf-8")
+    updated = ensure_backend_entrypoint(original)
+    if original != updated:
+        dockerfile.write_text(updated, encoding="utf-8")
     jar = base / "cict" / "app.jar"
     jar.parent.mkdir(parents=True, exist_ok=True)
     backup_rotate(jar)
     shutil.copy2(temp_path, jar)
     os.chmod(jar, 0o644)
     if new_tag:
-        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", new_tag):
-            return {"ok": False, "error": f"非法版本标签: {new_tag}（JAR 已替换，请手工修正 .env 的 CICT_IMAGE_TAG）"}
         env_path = base / ".env"
         if env_path.is_file():
             text = env_path.read_text(encoding="utf-8")
@@ -1053,7 +1063,12 @@ def console_root():
 
 
 UPDATE_FILE_SET = [
-    "gui/deploy-gui.py", "gui/VERSION", "bundle/install.sh",
+    "gui/deploy-gui.py", "gui/remote_install.py", "gui/VERSION", "bundle/install.sh",
+    "gui/remote-scripts/direct-profiles.sh", "gui/remote-scripts/run-online-direct.py",
+    "gui/remote-scripts/install-offline-2204.sh", "gui/remote-scripts/install-offline-2404.sh",
+    "gui/installer/installer_engine.py", "gui/installer/offline/build-offline.sh",
+    "gui/installer/offline/install-offline.sh", "gui/installer/offline/packages.sh",
+    "gui/installer/offline/README.md",
     "docker-compose.yml", ".env.example",
     "cict/Dockerfile", "cict/application.properties",
     "nginx/nginx.conf", "nginx/conf.d/cict.conf", "mariadb/server.cnf",
@@ -2442,7 +2457,7 @@ async function saveEnv(){
  const body={target_dir:collect().target_dir||'',values:collect()};
  const r=await(await api('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
  if(!r.ok)return toast('保存失败: '+r.error,false);
- toast('已保存 .env'+(r.warnings?'，警告: '+r.warnings:'')+'；要点生效请到②配置页底部或④服务页点「应用变更」')}
+ toast('已保存 .env'+(r.warnings?'，警告: '+r.warnings:'')+'，请在「变更」页点击「应用变更」使配置生效')}
 let TFILES={};
 async function loadTargetFiles(){
  const r=await(await api('/api/target-files')).json();if(!r.ok)return;
@@ -2518,7 +2533,7 @@ async function refreshJob(){
  const mark=all.match(/CICT_REMOTE_STATE (\{.*\})/);
  if(mark){try{renderManage(JSON.parse(mark[1]))}catch(e){}}
  const dl=all.match(/CICT_DOWNLOAD=(\S+)/);
- if(dl && !s.running && $('joblog').dataset.dl!==dl[1]){
+ if(dl && /^\/api\/remote-download\?id=[0-9a-f]{16}$/.test(dl[1]) && !s.running && $('joblog').dataset.dl!==dl[1]){
   $('joblog').dataset.dl=dl[1];
   let href=dl[1];
   if(tk()) href+=(href.indexOf('?')>=0?'&':'?')+'token='+encodeURIComponent(tk());
@@ -2673,8 +2688,6 @@ function toggleMachine(card){
 function renderMachines(){
  const box=$('rm-machines');
  if(!box) return;
- const pick=$('rm-manage-pick');
- const prev=pick?pick.value:'0';
  box.innerHTML='';
  MACHINES.forEach((m,i)=>{
   const card=document.createElement('div');
@@ -2682,18 +2695,28 @@ function renderMachines(){
   card.innerHTML='<h3>机器 '+(i+1)+'</h3>'+machineHtml(m)
    +(MACHINES.length>1?'<button type="button" class="mini" data-remove>移出这台</button>':'');
   box.appendChild(card);
-  card.querySelectorAll('select,input').forEach(el=>el.addEventListener('change',()=>toggleMachine(card)));
+  card.querySelectorAll('select,input').forEach(el=>el.addEventListener('change',()=>{
+   toggleMachine(card);
+   MACHINES=readMachines();
+   syncMachineList();
+  }));
   const rm=card.querySelector('[data-remove]');
   if(rm) rm.onclick=()=>removeMachine(i);
   toggleMachine(card);
  });
+ syncMachineList();
+}
+function syncMachineList(){
  const picks=[...document.querySelectorAll('.machine-pick')];
  const options=MACHINES.map((m,i)=>'<option value="'+i+'">机器 '+(i+1)+(m.host?' '+esc(m.host):'')+'</option>').join('');
  picks.forEach(el=>{
-  const keep=el===pick?prev:el.value;
+  const keep=el.value;
   el.innerHTML=options;
   if(keep && [...el.options].some(o=>o.value===keep)) el.value=keep;
-  el.onchange=()=>{document.querySelectorAll('.machine-pick').forEach(other=>{other.value=el.value;});};
+  el.onchange=()=>{
+   picks.forEach(other=>{other.value=el.value;});
+   document.querySelectorAll('.manage-box').forEach(box=>{box.textContent='请读取此机器的已装组件';});
+  };
  });
  const summary=$('fleet-summary');
  if(summary){
@@ -2761,25 +2784,25 @@ async function probeRemote(){
  const body=Object.assign(sshFields(),{action:'probe'});
  const r=await(await api('/api/remote-manage',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
  if(!r.ok)return toast(r.error||'未能读取',false);
- toast('正在读取已装组件');logFrom=0;$('joblog').textContent='';openDrawer();startPoll();
+ toast('正在读取已装组件');logFrom=r.since||0;$('joblog').textContent='';openDrawer();startPoll();
 }
 async function runManage(action, service){
  const zh={restart:'重启',backup:'备份',export:'导出',update:'更新'}[action];
  const body=Object.assign(sshFields(),{action:action,service:service});
  const r=await(await api('/api/remote-manage',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
  if(!r.ok)return toast(r.error||'未能开始',false);
- toast(zh+' '+service+' 已发起');logFrom=0;$('joblog').textContent='';openDrawer();startPoll();
+ toast(zh+' '+service+' 已发起');logFrom=r.since||0;$('joblog').textContent='';openDrawer();startPoll();
 }
 function renderManage(state){
  const boxes=[...document.querySelectorAll('.manage-box')];
  if(!boxes.length) return;
  const names={mariadb:'MariaDB',redis:'Redis',rabbitmq:'RabbitMQ',rustfs:'RustFS',cict:'后端',nginx:'Nginx'};
  boxes.forEach(box=>{
-  if(!state||!state.services||!state.services.length){box.textContent='这台机器没有检测到已安装的组件。';return}
+  if(!state||!Array.isArray(state.services)||!state.services.length){box.textContent='这台机器没有检测到已安装的组件。';return}
   const allow=(box.dataset.actions||'restart,backup,export,update').split(',');
-  let html='<div class="hint">检测到 '+state.mode+'：'+state.services.map(s=>names[s]||s).join('、')+'</div>';
+  let html='<div class="hint">检测到 '+esc(state.mode)+'：'+state.services.map(s=>esc(names[s]||s)).join('、')+'</div>';
   state.services.forEach(svc=>{
-   if(!names[svc])return;
+   if(typeof svc!=='string'||!Object.hasOwn(names,svc))return;
    html+='<div style="margin:8px 0"><b>'+names[svc]+'</b> ';
    ['restart','backup','export','update'].forEach(act=>{
     if(allow.indexOf(act)<0)return;
@@ -2807,30 +2830,9 @@ ONLINE_DIRECT_TASKS = (
 )
 
 
-def _write_secret_file(values):
-    DIRECT_SECRET_FILE.parent.mkdir(parents=True, exist_ok=True)
-    lines = [f"{key}={value}" for key, value in values.items()]
-    DIRECT_SECRET_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    os.chmod(DIRECT_SECRET_FILE, 0o600)
-
-
 def _direct_secrets():
-    """沿用已有 /etc/cict/secrets.env；没有则生成一份，不把密码写进任务日志。"""
-    if DIRECT_SECRET_FILE.is_file():
-        saved = parse_env(DIRECT_SECRET_FILE.read_text(encoding="utf-8"))
-        needed = ("DB_PASSWORD", "RABBIT_PASSWORD", "RABBIT_ADMIN_PASSWORD",
-                  "RUSTFS_ACCESS_KEY", "RUSTFS_SECRET")
-        if all(saved.get(key) for key in needed):
-            return saved, False
-    created = {
-        "DB_PASSWORD": secrets.token_hex(24),
-        "RABBIT_PASSWORD": secrets.token_hex(24),
-        "RABBIT_ADMIN_PASSWORD": secrets.token_hex(24),
-        "RUSTFS_ACCESS_KEY": secrets.token_hex(8),
-        "RUSTFS_SECRET": secrets.token_hex(24),
-    }
-    _write_secret_file(created)
-    return created, True
+    helper = runpy.run_path(str(SCRIPT_DIR / "remote-scripts" / "run-online-direct.py"))
+    return helper["load_or_create_direct_secrets"](DIRECT_SECRET_FILE)
 
 
 def _run_online_direct(append, server_name, jar_path, frontend_path):
@@ -2840,6 +2842,7 @@ def _run_online_direct(append, server_name, jar_path, frontend_path):
         return 1
     spec = importlib.util.spec_from_file_location("cict_installer_engine", root / "installer_engine.py")
     installer_engine = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = installer_engine
     spec.loader.exec_module(installer_engine)
 
     secret_values, created = _direct_secrets()
@@ -2849,11 +2852,7 @@ def _run_online_direct(append, server_name, jar_path, frontend_path):
         "data_root": "/data/app",
         "backend_jar": jar_path,
         "frontend_path": frontend_path,
-        "db_password": secret_values["DB_PASSWORD"],
-        "rabbit_password": secret_values["RABBIT_PASSWORD"],
-        "rabbit_admin_password": secret_values["RABBIT_ADMIN_PASSWORD"],
-        "rustfs_access_key": secret_values["RUSTFS_ACCESS_KEY"],
-        "rustfs_secret": secret_values["RUSTFS_SECRET"],
+        **secret_values,
     }
     deploy_app = bool(jar_path and frontend_path)
     try:
@@ -2868,13 +2867,7 @@ def _run_online_direct(append, server_name, jar_path, frontend_path):
             "backend_jar": "",
             "frontend_path": "",
         }
-        secret_map = {
-            "db_password": secret_values["DB_PASSWORD"],
-            "rabbit_password": secret_values["RABBIT_PASSWORD"],
-            "rabbit_admin_password": secret_values["RABBIT_ADMIN_PASSWORD"],
-            "rustfs_access_key": secret_values["RUSTFS_ACCESS_KEY"],
-            "rustfs_secret": secret_values["RUSTFS_SECRET"],
-        }
+        secret_map = secret_values
         append("未提供 JAR 和前端，只装直装运行环境，不部署应用。")
 
     def log_callback(task_id, message, level="info"):
@@ -3236,6 +3229,9 @@ class Handler(BaseHTTPRequestHandler):
             or parse_env((SRC / ".env.example").read_text()).get("CICT_IMAGE_TAG", "")
         if not needs_app and not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", tag or ""):
             tag = "unused"
+        if (MODE == "online" and needs_app and not values.get("app_jar")
+                and not values.get("tag") and not existing.get("CICT_IMAGE_TAG")):
+            tag = "pending"
         if MODE == "online" and not existing and needs_app and not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", tag or ""):
             return {"ok": False, "error": "首次部署需要有效的唯一版本号"}
         try:
@@ -3285,7 +3281,7 @@ def online_install_options(payload, needs_app, existing_tag=""):
     app_jar = (payload.get("app_jar") or "").strip()
     frontend = (payload.get("frontend") or "").strip()
     tag = (payload.get("tag") or existing_tag or "").strip()
-    if needs_app and app_jar and not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", tag or ""):
+    if needs_app and app_jar and (tag in ("pending", "unused") or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", tag)):
         return None, "填写了 JAR 就要写版本号（tag）"
     extra = ["--online"]
     if needs_app and app_jar:
@@ -3297,9 +3293,9 @@ def online_install_options(payload, needs_app, existing_tag=""):
 
 def remote_layout():
     """在线模式从仓库 deploy/ 取文件；离线包把脚本放在包根。"""
-    if MODE == "online":
-        return SRC, SCRIPT_DIR / "remote-scripts", SRC.parent / "installer" / "installer_engine.py"
-    return SRC, SCRIPT_DIR / "remote-scripts", SCRIPT_DIR / "installer_engine.py"
+    root = installer_root()
+    engine = root / "installer_engine.py" if root else SCRIPT_DIR / "installer_engine.py"
+    return SRC, SCRIPT_DIR / "remote-scripts", engine
 
 
 def start_fleet(payload):
@@ -3319,6 +3315,7 @@ def start_fleet(payload):
 
     def fn(append):
         ips = {}
+        ports = {}
         found = {}
         sources = {}
         hidden = []
@@ -3338,21 +3335,19 @@ def start_fleet(payload):
             say(step["command"])
             return run_ssh(step, step["script"], step["dry_run"])
 
-        def discover(index):
+        def discover(index, ip_only=False):
             machine = planned["machines"][index]
             target = machine.get("target_dir") or "/data/app/cict-docker"
             lines = []
-
-            def collect(line):
-                lines.append(line)
 
             code = remote_install.stream_ssh(
                 remote_install.ssh_argv(
                     machine["host"], machine.get("port") or "22", machine["user"],
                     Path(machine["key_path"]).expanduser(), dry_run=False, ssh_bin=ssh_bin,
                 ),
-                remote_install.discover_script(target),
-                collect,
+                "printf 'CICT_MACHINE_IP=%s\\n' \"$(hostname -I)\"" if ip_only else
+                remote_install.discover_script(target, machine["method"]),
+                lines.append,
             )
             parsed = remote_install.parse_discover_output(lines)
             for line in parsed["public"]:
@@ -3361,6 +3356,16 @@ def start_fleet(payload):
                 return code
             if parsed["ip"]:
                 ips[index] = parsed["ip"]
+            if machine["method"] == "docker" and not ip_only:
+                env = remote_install.read_env_text(next(iter(parsed["files"].values()), ""))
+                ports[index] = {}
+                for name in ("mariadb", "rabbitmq", "rustfs"):
+                    value = env.get(name.upper() + "_PORT")
+                    if value and name in machine["profiles"]:
+                        if not value.isdecimal() or not 1 <= int(value) <= 65535:
+                            say(f"{name} 对外端口不合法")
+                            return 1
+                        ports[index][name] = value
             if parsed["secrets"]:
                 found[index] = parsed["secrets"]
                 hidden.extend(parsed["secrets"].values())
@@ -3369,12 +3374,12 @@ def start_fleet(payload):
             return 0
 
         for step in planned["steps"]:
-            if step.get("pending_link") and not planned["dry_run"]:
+            if step["index"] == planned["app_index"] and not planned["dry_run"]:
                 continue
             code = run_step(step)
             if code != 0:
                 return code
-            if planned["dry_run"]:
+            if planned["dry_run"] or planned["app_index"] is None:
                 continue
             code = discover(step["index"])
             if code != 0:
@@ -3392,7 +3397,13 @@ def start_fleet(payload):
             say("清单里没有 app，不需要回写地址和密码。")
             return 0
 
-        resolved, err = remote_install.resolve_endpoints(planned["shape"], ips)
+        app_index = planned["app_index"]
+        app_machine = planned["machines"][app_index]
+        if app_machine["method"] == "docker" and "rustfs" in app_machine["profiles"]:
+            code = discover(app_index, ip_only=True)
+            if code:
+                return code
+        resolved, err = remote_install.resolve_endpoints(planned["shape"], ips, ports)
         if err:
             say(err)
             return 1
@@ -3401,33 +3412,6 @@ def start_fleet(payload):
             f"数据库 {endpoints['db_host']}:{endpoints['db_port']}，"
             f"队列 {endpoints['mq_host']}:{endpoints['mq_port']}，RustFS {endpoints['rustfs_upstream']}"
         )
-        app_index = planned["app_index"]
-        if planned["cross"]:
-            payload = dict(planned["machines"][app_index])
-            payload.update({
-                "db_host": endpoints["db_host"],
-                "db_port": endpoints["db_port"],
-                "mq_host": endpoints["mq_host"],
-                "mq_port": endpoints["mq_port"],
-                "rustfs_upstream": endpoints["rustfs_upstream"],
-                "dry_run": False,
-            })
-            payload.pop("link_later", None)
-            app_plan = remote_install.plan(payload, deploy_dir, scripts_dir, engine)
-            if not app_plan["ok"]:
-                say(app_plan["error"])
-                return 1
-            app_plan["index"] = app_index
-            app_plan["title"] = f"第 {app_index + 1} 台 {app_plan['host']}"
-            app_plan["dry_run"] = False
-            code = run_step(app_plan)
-            if code != 0:
-                return code
-            if any(name in app_plan["profiles"] for name in ("mariadb", "rustfs", "rabbitmq")):
-                code = discover(app_index)
-                if code != 0:
-                    return code
-
         secrets = {}
         labels = {
             "db_password": "数据库",
@@ -3451,26 +3435,28 @@ def start_fleet(payload):
                 secrets[key] = got[key]
             say(f"已从第 {src + 1} 台读取{labels[keys[0]]}密码，来源 {sources.get(src, '密码文件')}，内容不写入日志。")
 
-        app_machine = planned["machines"][app_index]
-        method = app_machine["method"]
-        public_s3 = (endpoints.get("public_s3") or "") if method == "docker" else ""
-        if not secrets and not public_s3:
-            say("组件和 app 在同一台，密码已在本机生成，无需抄写。")
-            return 0
-        try:
-            script = remote_install.apply_link_script({
-                "method": method,
-                "target_dir": app_machine.get("target_dir") or "/data/app/cict-docker",
-                "endpoints": endpoints,
+        payload = dict(app_machine)
+        payload.update(endpoints)
+        payload.pop("link_later", None)
+        link = None
+        if secrets or (app_machine["method"] == "docker" and endpoints["public_s3"]):
+            link = {
+                "method": app_machine["method"],
+                "target_dir": app_machine["target_dir"],
                 "secrets": secrets,
-                "public_s3": public_s3,
-            })
-        except ValueError as exc:
+                "public_s3": endpoints["public_s3"],
+            }
+        try:
+            app_plan = remote_install.plan(payload, deploy_dir, scripts_dir, engine, link=link)
+        except (ValueError, FileNotFoundError) as exc:
             say(str(exc))
             return 1
-        say("正在把地址和密码写到装 app 的机器并重新加载。密码不写入日志。")
-        code = run_ssh(app_machine, script, False)
-        if code != 0:
+        if not app_plan["ok"]:
+            say(app_plan["error"])
+            return 1
+        app_plan["title"] = f"第 {app_index + 1} 台 {app_plan['host']}"
+        code = run_step(app_plan)
+        if code:
             return code
         say("部署完成。")
         return 0
@@ -3524,7 +3510,7 @@ def _remember_download(path):
 def start_remote_pack(payload):
     if MODE != "online":
         return {"ok": False, "error": "打包需要在带 installer/offline 的运维机仓库里运行"}
-    build = SRC.parent / "installer" / "offline" / "build-offline.sh"
+    build = (installer_root() or SRC.parent / "installer") / "offline" / "build-offline.sh"
     if not build.is_file():
         return {"ok": False, "error": f"找不到 {build}"}
     planned = remote_install.plan_offline_build(payload or {}, build)
@@ -3599,9 +3585,11 @@ def start_remote_manage(payload):
             append(f"CICT_DOWNLOAD=/api/remote-download?id={token}")
         return code
 
+    with JOB.lock:
+        since = len(JOB.lines)
     if not JOB.start_fn("远程管理", fn):
         return {"ok": False, "error": "已有任务在运行"}
-    return {"ok": True, "summary": planned["summary"], "command": planned["command"]}
+    return {"ok": True, "summary": planned["summary"], "command": planned["command"], "since": since}
 
 
 def main():

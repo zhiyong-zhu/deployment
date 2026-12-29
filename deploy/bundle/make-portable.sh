@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 生成单文件便携安装器 cict-installer.run：
-# 把 deploy/ 全部部署文件内嵌进一个自解压可执行脚本。
+# 把 Docker 部署文件、运维控制台和直装引擎内嵌进一个自解压脚本。
 # 不带 JAR/前端也能装本机选中的环境；组件用 --profiles（写入 COMPOSE_PROFILES）拆开。
 # 离线部署仍使用 build-bundle.sh 产出的完整离线包，镜像体积不适合内嵌。
 set -euo pipefail
@@ -15,16 +15,25 @@ STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
 # 控制台版本标识：CI 用环境变量注入（tag 名），本地回退 git describe / 时间戳。
-# 写入 deploy/gui/VERSION 随包发布（已 gitignore，打包后清理）；运维台据此显示版本与检查更新。
+# 写入暂存目录的 gui/VERSION 随包发布；运维台据此显示版本与检查更新。
 CONSOLE_VERSION="${CICT_CONSOLE_VERSION:-$(git -C "$DEPLOY_DIR" describe --tags --always 2>/dev/null || true)}"
 [[ -n "$CONSOLE_VERSION" ]] || CONSOLE_VERSION="dev-$(date +%Y%m%d%H%M)"
-printf '%s\n' "$CONSOLE_VERSION" > "$DEPLOY_DIR/gui/VERSION"
+mkdir -p "$STAGE/gui"
+printf '%s\n' "$CONSOLE_VERSION" > "$STAGE/gui/VERSION"
 
-tar -czf "$STAGE/payload.tar.gz" -C "$DEPLOY_DIR" \
-  --exclude='bundle/dist' --exclude='bundle/install.ps1' --exclude='bundle/install.cmd' \
-  --exclude='__pycache__' --exclude='.DS_Store' .
-
-rm -f "$DEPLOY_DIR/gui/VERSION"
+# 按清单打包，避免把部署机的 .env、令牌、构建目录和测试文件装进安装器。
+mkdir -p "$STAGE/gui/installer/offline"
+cp "$DEPLOY_DIR/../installer/installer_engine.py" "$STAGE/gui/installer/"
+cp "$DEPLOY_DIR/../installer/offline/"{build-offline.sh,install-offline.sh,packages.sh,README.md} "$STAGE/gui/installer/offline/"
+payload=(
+  .env.example docker-compose.yml bundle/install.sh cict/Dockerfile cict/application.properties
+  nginx/nginx.conf nginx/conf.d/cict.conf mariadb/server.cnf
+  gui/deploy-gui.py gui/remote_install.py gui/remote-scripts/run-online-direct.py
+  gui/remote-scripts/{direct-profiles,install-offline-2204,install-offline-2404}.sh
+)
+if [[ -d "$DEPLOY_DIR/db/init" ]]; then payload+=(db/init); fi
+COPYFILE_DISABLE=1 tar -czf "$STAGE/payload.tar.gz" -C "$DEPLOY_DIR" "${payload[@]}" \
+  -C "$STAGE" gui/VERSION gui/installer
 
 # 头部先以占位符渲染，统计行数后回填（只改内容不改行数，tail -n 偏移恒准）。
 # 提取用 tail -n 而非 awk/sed：二进制负载必须按字节切分，文本工具在部分 locale 下会损坏字节。
@@ -37,10 +46,10 @@ cat > "$HEADER" <<'HDR'
 #          先安装/更新常驻运维控制台（cict-ops systemd 服务），随后按输出提示
 #          在浏览器里完成部署与日常运维（http://127.0.0.1:8788/?token=...）
 # 只装环境 : sudo ./cict-installer.run --online
-#            不需要 JAR / 前端 zip。四个组件都装上，但不启动后端和 Nginx。
+#            不需要 JAR / 前端 zip。启动依赖和 Nginx 示例页，暂不启动后端。
 # 拆分   : sudo ./cict-installer.run --online --profiles mariadb,rustfs
 #            可选 mariadb、rustfs、rabbitmq、app。app = Redis + 后端 + Nginx。
-#            不含 app 时不部署后端。含 app 但没给 JAR 时只启动该 profile 里的依赖。
+#            不含 app 时不部署后端。含 app 但没给 JAR 时启动 Redis 和 Nginx。
 # 一次装完: sudo ./cict-installer.run --online --app-jar <jar> --frontend <zip或目录> --tag <唯一版本号>
 # 兼容   : sudo ./cict-installer.run --gui   （无 systemd 时的一次性向导模式）
 # 其余参数与 deploy/bundle/install.sh 完全一致（--help 查看）
