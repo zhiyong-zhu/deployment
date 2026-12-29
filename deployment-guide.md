@@ -995,11 +995,16 @@ ssh -L 8788:127.0.0.1:8788 <用户>@<服务器IP>
 
 ### 4.0 一键安装包（推荐入口）
 
-以上流程已封装为仓库 `deploy/bundle/` 中的两个脚本，**日常发布直接使用**；4.1~4.6 的手工步骤保留作为透明说明与排障参考。
+以上流程已封装在仓库 `deploy/bundle/` 中，**日常发布直接使用**。4.1~4.6 的手工步骤保留作为排障参考。
 
 **联网机器制包**（要求与目标机同架构、同系统版本，已按 3.5 安装 Docker，另需 `unzip`、`dpkg-dev`）：
 
+先装基础环境时，在仓库根目录执行 `sudo apt-get update --error-on=any` 后运行 `./deploy/bundle/build-bundle.sh --env-only --tag env-ubuntu-24.04-amd64`。此包包含 Docker Engine、MariaDB、Redis、RabbitMQ、RustFS、Nginx 和 Eclipse Temurin 17 JRE，无需业务 JAR 和前端。
+
+要同时打包前后端，请使用以下命令。
+
 ```bash
+sudo apt-get update --error-on=any
 cd deploy/bundle
 ./build-bundle.sh \
   --app-jar /path/to/cict-dist-2.1.2.jar \
@@ -1018,6 +1023,8 @@ cd cict-offline-bundle
 sudo ./install.sh
 ```
 
+基础环境包首次启动五个基础服务，Nginx 显示示例页，JRE 镜像留在本机。后续补业务时，在这个解压目录执行 `sudo ./install.sh --app-jar /path/to/cict.jar --tag 2.1.2 --frontend /path/to/dist.zip`。脚本使用本地 JRE 镜像构建后端，整个过程可在断网状态下完成。
+
 `install.sh` 幂等：重复执行保留已有 `.env` 密码与 `data/` 数据，仅同步项目文件并重新拉起服务，因此**离线升级同样是用新包重跑本命令**（等价于 A.3.3 的手工流程），回滚即用旧 tag 的包重跑。安装报告写入 `<部署目录>/install-report.txt`（不含密码）。
 
 **图形界面（可选）**：安装包内已附带部署向导 `deploy-gui.py`（`build-bundle.sh` 自动打包）。目标机执行 `sudo python3 deploy-gui.py`，通过 SSH 隧道在浏览器中完成配置编辑、一键安装与逐项验证，见 `deploy/gui/README.md`。
@@ -1032,22 +1039,19 @@ sudo ./install.sh
 
 #### 4.1.2 准备项目文件
 
-仓库 `deploy/` 目录即完整项目文件，克隆到联网机器即可；后端 JAR 与前端产物在制包时通过 `--app-jar`、`--frontend` 参数注入。
+将仓库克隆到联网机器，保留同级的 `deploy/` 和 `installer/` 目录。后端 JAR 与前端产物在制包时通过 `--app-jar`、`--frontend` 参数注入。
 
 #### 4.1.3 下载 Docker Engine 离线安装包
 
 ```bash
-mkdir -p ~/docker-offline
-cd ~/docker-offline
+# 在仓库根目录执行，~/docker-offline 必须为空或尚未创建
+sudo apt-get update --error-on=any
 sudo apt install -y dpkg-dev
-
-apt-get download $(apt-cache depends --recurse --no-recommends --no-suggests --no-conflicts --no-breaks --no-replaces --no-enhances \
-  docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin | grep "^\w" | sort -u)
-
-dpkg-scanpackages . /dev/null | gzip -9c > Packages.gz
-sha256sum *.deb Packages.gz > docker-packages.sha256
-ls -lh *.deb
+bash deploy/bundle/docker-offline.sh build ~/docker-offline
+install -m 0755 deploy/bundle/docker-offline.sh ~/docker-offline/
 ```
+
+制包机需要可用的 Ubuntu 和 Docker 软件源。脚本下载必需依赖，生成 `Packages`、`Packages.gz` 和校验清单，再仅使用包内索引模拟安装。推荐包和建议包默认跳过。
 
 ### 4.2 拉取并导出全部镜像
 
@@ -1110,15 +1114,9 @@ tar -zxvf cict-docker-offline-bundle.tar.gz
 
 ```bash
 cd /data/app/docker-offline
-sha256sum -c docker-packages.sha256
-echo 'deb [trusted=yes] file:/data/app/docker-offline ./' \
-  | sudo tee /etc/apt/sources.list.d/docker-offline.list
-sudo apt update
-sudo apt-get install -y --no-download docker-ce docker-ce-cli containerd.io \
-  docker-buildx-plugin docker-compose-plugin
-
-sudo systemctl enable docker
-sudo systemctl start docker
+# 校验 deb 和索引，只启用临时 file: 源，不修改 /etc/apt
+sudo bash ./docker-offline.sh install "$PWD"
+sudo systemctl enable --now docker
 sudo usermod -aG docker "$USER"
 
 # 退出 SSH 会话并重新登录，使 docker 组权限生效

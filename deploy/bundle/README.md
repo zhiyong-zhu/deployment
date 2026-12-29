@@ -58,10 +58,26 @@ sudo python3 deploy-gui.py          # 浏览器（经 SSH 隧道）访问 http:/
 | 脚本 | 执行位置 | 作用 |
 |------|---------|------|
 | `build-bundle.sh` | 联网的 Ubuntu（与目标机同架构、同系统版本） | 拉取/构建全部镜像并导出 tar、下载 Docker Engine 离线 deb 包、组装项目文件，生成带 sha256 清单的完整离线安装包 |
+| `docker-offline.sh` | 联网制包机和离线目标机 | 由制包和安装脚本调用，统一处理 Docker Engine 的必需依赖、仓库索引和校验 |
 
 ## 制包（联网机器）
 
+只装基础环境时，在与目标机同版本、同架构的 Ubuntu 上运行以下命令。
+
 ```bash
+sudo apt-get update --error-on=any
+cd deploy/bundle
+./build-bundle.sh --env-only --tag env-ubuntu-24.04-amd64
+```
+
+基础环境包包含 Docker Engine 及其依赖和 6 个镜像。MariaDB、Redis、RabbitMQ、RustFS 和 Nginx 默认启动，Eclipse Temurin 17 JRE 用于后续在断网机器上构建后端。包里没有业务 JAR 和前端，首次安装会生成示例页。版本标签只是文件名的一部分，不能用来切换架构。
+
+如需复用已校验的 Engine 仓库，在制包命令中加 `--engine-dir /path/to/docker-offline`。脚本从 Docker CE 的 deb 读取架构，按该架构拉取、导出镜像。此选项要求 Docker 支持 `docker save --platform`，不能同时使用 `--skip-engine`。
+
+同时提供业务后端和前端时，改用以下命令。
+
+```bash
+sudo apt-get update --error-on=any
 cd deploy/bundle
 ./build-bundle.sh \
   --app-jar /path/to/cict-dist-2.1.2.jar \
@@ -97,10 +113,26 @@ sudo ./install.sh
 
 ## 离线升级后端
 
+使用 `--env-only` 生成的包可以直接补装业务。保留解压目录，将业务文件放到包外，在原包目录执行以下命令。
+
+```bash
+sudo ./install.sh --app-jar /path/to/cict.jar --tag 2.1.2 --frontend /path/to/dist.zip
+```
+
+后端镜像从已导入的 JRE 在本机构建。只换前端时仅传 `--frontend`，只换后端时传 `--app-jar` 和新 `--tag`。保留原有的密码和数据卷。离线模式启动服务时禁止 Compose 拉取镜像或自动构建。
+
+对于已包含业务的完整包，升级方法如下。
+
 按上文用新 JAR、新 `--tag` 重新制包并重跑 `install.sh` 即可；等价于部署指南 4.5 的手工流程。回滚 = 用旧 tag 的包重跑。
 
 ## 设计说明
 
-- 镜像版本、服务编排以 `deploy/docker-compose.yml` 为单一事实源，制包脚本不另行维护镜像清单之外的版本逻辑
+- 基础镜像列表见包内 `images/base-images.txt`，版本应与 `deploy/docker-compose.yml` 和 `deploy/cict/Dockerfile` 一致
 - `manifest.sha256` 覆盖 bundle 内全部文件；`images.sha256`、`docker-packages.sha256` 在各自子目录内二次校验
-- Docker Engine 离线安装使用本地 apt 仓库（`file:` 源 + `--no-download`），安装完成后即删除该源，避免污染目标机 apt
+- 制包时 APT 按空的已安装包清单解析依赖，生成 `Packages` 和 `Packages.gz`，然后只用包内索引模拟安装。制包和安装都跳过推荐包及建议包
+- 安装时只使用临时的 `file:` 软件源、索引和缓存，不修改系统软件源。安装脚本会将 deb 和解压的索引临时复制到 `/tmp`，请预留相应空间
+- 旧包只有 `Packages.gz` 时，新版 `docker-offline.sh install` 会在临时目录解压。旧包内的 `install.sh` 不会自动更新，建议用新版脚本重新制包。若旧包缺少必需的 deb，必须重新制包或补齐依赖后重新生成校验清单
+
+## 回归测试
+
+在装有 Docker、Python 3 和 `dpkg-dev` 的 Ubuntu 上执行 `bash deploy/bundle/test-docker-offline.sh`。测试使用本地 APT 测试仓库，在禁用网络的临时容器中安装测试包。默认使用 `ubuntu:24.04`，可用 `TEST_UBUNTU_IMAGE` 指定本地 Ubuntu 24.04 镜像。

@@ -73,7 +73,8 @@ services:
       - "${RABBITMQ_BIND_ADDRESS:-127.0.0.1}:${RABBITMQ_PORT:-5672}:5672"
       - "${ADMIN_BIND_ADDRESS}:${RABBITMQ_MGMT_PORT}:15672"
     healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "ping"]
+      # 先等服务端生成 cookie，防止首次健康检查以 root 身份抢先创建它。
+      test: ["CMD-SHELL", "test -s /var/lib/rabbitmq/.erlang.cookie && exec gosu rabbitmq rabbitmq-diagnostics -q check_running"]
       interval: 15s
       timeout: 10s
       retries: 10

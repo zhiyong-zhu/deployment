@@ -69,6 +69,12 @@ jobs:
           grep -q "模式: online" /tmp/gui.log
       - name: 数据导入导出测试
         run: python3 deploy/gui/test_data_transfer.py
+      - name: Docker 离线制包与断网安装测试
+        run: |
+          if ! command -v dpkg-scanpackages >/dev/null; then
+            sudo apt-get update -qq && sudo apt-get install -y dpkg-dev
+          fi
+          bash deploy/bundle/test-docker-offline.sh
 
   build:
     name: 构建便携安装器

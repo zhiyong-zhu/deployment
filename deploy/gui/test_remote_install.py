@@ -119,8 +119,17 @@ class RemotePlanTest(unittest.TestCase):
         self.assertNotIn("--frontend", result["command"])
         script = (DEPLOY / "bundle" / "install.sh").read_text(encoding="utf-8")
         self.assertIn("环境已装好，等待部署前端", script)
-        self.assertIn("docker compose up -d --no-deps --force-recreate nginx", script)
+        self.assertIn('docker compose up -d "${up_opts[@]}" --no-deps --force-recreate nginx', script)
         self.assertNotIn("在线模式需要提供 JAR", script)
+
+    def test_docker_offline_uses_loaded_images_and_local_build_only(self):
+        script = (DEPLOY / "bundle" / "install.sh").read_text(encoding="utf-8")
+        self.assertIn('if [[ "$ONLINE" -eq 0 ]]; then\n  up_opts=(--pull never --no-build)', script)
+        self.assertIn('run_opts=(--pull never)', script)
+        self.assertIn('docker build --pull=false --network none', script)
+        for line in script.splitlines():
+            if line.strip().startswith("docker compose up "):
+                self.assertIn('"${up_opts[@]}"', line)
 
     def test_rejects_mismatched_os_and_method(self):
         cases = [

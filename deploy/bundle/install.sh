@@ -11,6 +11,7 @@ TARGET_DIR="/data/app/cict-docker"
 STATE_FILE="/etc/cict-docker/deploy.env"
 TARGET_DIR_EXPLICIT=0
 ONLINE=0
+ENV_ONLY=0
 CONSOLE_ONLY=0
 APP_JAR=""
 FRONTEND=""
@@ -102,6 +103,7 @@ usage() {
   cat <<'USAGE'
 用法（离线，默认）: 在离线安装包解压目录内执行
   sudo ./install.sh [选项]
+  基础环境包后续补应用: sudo ./install.sh --app-jar <jar> --tag <版本号> [--frontend <zip或目录>]
 
 用法（在线）: 在仓库 deploy/bundle/ 目录下执行
   sudo ./install.sh --online [选项]
@@ -246,21 +248,17 @@ if [[ "$ONLINE" -eq 1 ]]; then
   [[ -f "$DEPLOY_DIR/docker-compose.yml" ]] || die "未找到部署文件目录（应在 deploy/bundle/ 下执行）"
   [[ -f "$DEPLOY_DIR/.env.example" ]] || die "缺少 $DEPLOY_DIR/.env.example"
   SRC="$DEPLOY_DIR"
-  # --console-only 不部署应用。--app-jar / --frontend 均可选；
-  # 都不提供时只装依赖服务（见第 6 步 HAVE_BACKEND）。不含 app 的机器不部署后端。
-  if [[ "$CONSOLE_ONLY" -eq 0 ]]; then
-    [[ -z "$APP_JAR" || -f "$APP_JAR" ]] || die "JAR 文件不存在: $APP_JAR"
-    [[ -z "$FRONTEND" || -e "$FRONTEND" ]] || die "前端产物不存在: $FRONTEND"
-    if [[ -n "$TAG" && ! "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
-      die "版本标签不合法: $TAG"
-    fi
-    if [[ -n "$FRONTEND" && "$FRONTEND" == *.zip ]] && ! command -v unzip >/dev/null 2>&1; then
-      die "解压前端 zip 需要 unzip（sudo apt install -y unzip）"
-    fi
-  fi
 else
   [[ -f "$SCRIPT_DIR/manifest.sha256" ]] || die "当前目录不是完整的离线安装包（缺少 manifest.sha256）；在线部署请使用 --online 模式"
   SRC="$SCRIPT_DIR/project"
+  if [[ -f "$SCRIPT_DIR/bundle-mode" ]] && grep -qx env-only "$SCRIPT_DIR/bundle-mode"; then ENV_ONLY=1; fi
+fi
+if [[ "$CONSOLE_ONLY" -eq 0 && ( "$ONLINE" -eq 1 || "$ENV_ONLY" -eq 1 ) ]]; then
+  [[ -z "$APP_JAR" || -f "$APP_JAR" ]] || die "JAR 文件不存在: $APP_JAR"
+  [[ -z "$FRONTEND" || -e "$FRONTEND" ]] || die "前端产物不存在: $FRONTEND"
+  if [[ -n "$TAG" && ! "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+    die "版本标签不合法: $TAG"
+  fi
 fi
 
 [[ "$(id -u)" -eq 0 ]] || die "请使用 sudo 运行（需要安装 Docker Engine 与写入 /data）"
@@ -284,10 +282,18 @@ EOF
 fi
 
 # ===== 0. 环境预检 =====
+if [[ "$ONLINE" -eq 0 ]]; then
+  # 离线包内的脚本和 deb 在安装 Docker 前就要校验。
+  log "校验安装包完整性..."
+  (cd "$SCRIPT_DIR" && sha256sum -c manifest.sha256 --quiet) \
+    || die "安装包校验失败，请重新传输并核对 .sha256 文件"
+fi
 . /etc/os-release
 [[ "${ID:-}" = "ubuntu" && "${VERSION_ID:-}" = "24.04" ]] \
   || log "警告: 本安装包针对 Ubuntu 24.04 验证，当前系统 ${PRETTY_NAME:-未知}，继续执行但不承诺兼容"
-[[ "$(uname -m)" = "x86_64" ]] || log "警告: 本安装包为 amd64，当前架构 $(uname -m)"
+if [[ "$ONLINE" -eq 0 && -f "$SCRIPT_DIR/bundle-arch" ]]; then
+  [[ "$(cat "$SCRIPT_DIR/bundle-arch")" == "$(dpkg --print-architecture)" ]] || die "安装包架构与目标机不一致"
+fi
 
 AVAIL_GB="$(( $( { df -Pk /data 2>/dev/null || df -Pk /; } | awk 'NR==2{print $4}') / 1024 / 1024 ))"
 [[ "${AVAIL_GB:-0}" -ge 30 ]] || log "警告: /data 可用空间约 ${AVAIL_GB:-?}GB，低于建议值 30GB"
@@ -313,7 +319,7 @@ else
   normalize_profiles ""
 fi
 log "本机组件: $ACTIVE_PROFILES"
-if [[ "$ONLINE" -eq 1 && "$CONSOLE_ONLY" -eq 0 ]]; then
+if [[ "$ONLINE" -eq 1 || "$ENV_ONLY" -eq 1 ]]; then
   if profile_enabled app; then
     if [[ -n "$APP_JAR" ]]; then
       [[ -n "$TAG" && "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "升级后端必须提供合法版本标签 --tag"
@@ -380,15 +386,9 @@ $DISTRO_CODENAME stable" > /etc/apt/sources.list.d/docker.list
 }
 
 install_engine_offline() {
-  [[ -f "$SCRIPT_DIR/docker-offline/docker-packages.sha256" ]] \
+  [[ -f "$SCRIPT_DIR/docker-offline.sh" && -f "$SCRIPT_DIR/docker-offline/docker-packages.sha256" ]] \
     || die "bundle 未包含 Docker Engine 离线包，请去掉 --skip-engine 重新制包或手工安装 Docker"
-  (cd "$SCRIPT_DIR/docker-offline" && sha256sum -c docker-packages.sha256 --quiet) \
-    || die "Docker 离线包校验失败"
-  echo "deb [trusted=yes] file:$SCRIPT_DIR/docker-offline ./" > /etc/apt/sources.list.d/docker-offline.list
-  apt-get update -o Acquire::AllowInsecureRepositories=true -qq
-  apt-get install -y --no-download docker-ce docker-ce-cli containerd.io \
-    docker-buildx-plugin docker-compose-plugin
-  rm -f /etc/apt/sources.list.d/docker-offline.list
+  bash "$SCRIPT_DIR/docker-offline.sh" install "$SCRIPT_DIR/docker-offline"
   systemctl enable --now docker
 }
 
@@ -513,28 +513,34 @@ else
   log "/etc/docker/daemon.json 无需修改（已包含日志轮转与加速器配置）"
 fi
 
-# ===== 2. 离线模式：校验并加载镜像；在线模式：校验安装包 =====
+# ===== 2. 离线模式：校验并加载镜像 =====
 if [[ "$ONLINE" -eq 0 ]]; then
-  log "校验安装包完整性..."
-  (cd "$SCRIPT_DIR" && sha256sum -c manifest.sha256 --quiet) \
-    || die "安装包校验失败，请重新传输并核对 .sha256 文件"
   log "校验并加载离线镜像..."
   (cd "$SCRIPT_DIR/images" && sha256sum -c images.sha256 --quiet) || die "镜像校验失败"
   for image_tar in "$SCRIPT_DIR"/images/*.tar; do
     log "加载 $(basename "$image_tar") ..."
     docker load -i "$image_tar"
   done
+  if [[ -f "$SCRIPT_DIR/images/base-images.txt" ]]; then
+    while IFS= read -r image; do
+      arch="$(docker image inspect --format '{{.Architecture}}' "$image")" || die "未加载镜像 $image"
+      [[ "$arch" == "$(dpkg --print-architecture)" ]] || die "镜像 $image 的架构 $arch 与目标机不一致"
+    done < "$SCRIPT_DIR/images/base-images.txt"
+  fi
 fi
 
 # ===== 3. 项目文件来源（两种模式在此统一；--app-jar/--frontend 可只给其一） =====
-if [[ "$ONLINE" -eq 1 ]]; then
-  SRC="$DEPLOY_DIR"
+if [[ "$ONLINE" -eq 1 || "$ENV_ONLY" -eq 1 ]]; then
   SRC_APP_JAR="$APP_JAR"
   # 前端产物解压/定位（未提供 --frontend 时跳过，保留部署目录现有前端）
   if [[ -n "$FRONTEND" ]]; then
     FRONTEND_TMP="$(mktemp -d)"
     if [[ "$FRONTEND" == *.zip ]]; then
-      unzip -q "$FRONTEND" -d "$FRONTEND_TMP"
+      if command -v unzip >/dev/null; then
+        unzip -q "$FRONTEND" -d "$FRONTEND_TMP"
+      else
+        python3 -m zipfile -e "$FRONTEND" "$FRONTEND_TMP"
+      fi
     else
       FRONTEND_TMP="$FRONTEND"
     fi
@@ -593,7 +599,7 @@ if [[ -n "${SRC_HTML:-}" ]]; then
   chmod -R a+rX "$TARGET_DIR/nginx/html"
 fi
 EXAMPLE_PAGE=0
-if [[ "$ONLINE" -eq 1 ]] && profile_enabled app && [[ -z "${SRC_HTML:-}" ]] \
+if profile_enabled app && [[ -z "${SRC_HTML:-}" ]] \
    && [[ ! -f "$TARGET_DIR/nginx/html/index.html" ]]; then
   mkdir -p "$TARGET_DIR/nginx/html"
   cat > "$TARGET_DIR/nginx/html/index.html" <<'EOF'
@@ -610,7 +616,7 @@ EOF
   EXAMPLE_PAGE=1
   log "未提供前端，已写入示例页。"
 fi
-if [[ "$ONLINE" -eq 1 && -n "${FRONTEND_TMP:-}" && "$FRONTEND_TMP" != "$FRONTEND" ]]; then
+if [[ -n "${FRONTEND_TMP:-}" && "$FRONTEND_TMP" != "$FRONTEND" ]]; then
   rm -rf "$FRONTEND_TMP"
 fi
 install -m 0644 "$SRC/mariadb/server.cnf" "$TARGET_DIR/mariadb/"
@@ -748,7 +754,7 @@ docker compose config --quiet
 
 # 是否具备后端（有 JAR 可构建，或已有 app.jar + 对应镜像）。不具备时只拉起依赖服务。
 HAVE_BACKEND=0
-if [[ "$ONLINE" -eq 0 ]]; then
+if [[ "$ONLINE" -eq 0 && "$ENV_ONLY" -eq 0 ]]; then
   HAVE_BACKEND=1
 elif [[ -n "$APP_JAR" ]]; then
   HAVE_BACKEND=1
@@ -851,12 +857,23 @@ PYEOF
   fi
 fi
 
-# 离线模式镜像已在第 2 步 docker load 载入，在线模式刚拉取完成。
+# 离线模式只使用已加载的镜像。基础环境包可以在断网后补传业务 JAR。
+up_opts=()
+run_opts=()
+if [[ "$ONLINE" -eq 0 ]]; then
+  up_opts=(--pull never --no-build)
+  run_opts=(--pull never)
+  if [[ "$ENV_ONLY" -eq 1 && -n "$APP_JAR" ]]; then
+    log "用包内 JRE 离线构建后端镜像 cict/backend:$BUNDLE_TAG ..."
+    docker build --pull=false --network none -t "cict/backend:$BUNDLE_TAG" "$TARGET_DIR/cict"
+  fi
+fi
+
 # 没有可用后端时仍启动 Redis 和 Nginx，不启动业务容器 cict。
 apply_rustfs_upstream
 if profile_enabled app; then
   log "校验 Nginx 语法..."
-  docker compose run --rm --no-deps nginx nginx -t
+  docker compose run "${run_opts[@]}" --rm --no-deps nginx nginx -t
 fi
 
 START_SERVICES=()
@@ -872,14 +889,14 @@ if profile_enabled app; then
   fi
 fi
 log "启动本机服务: ${START_SERVICES[*]-（无）}"
-docker compose up -d "${START_SERVICES[@]}"
+docker compose up -d "${up_opts[@]}" "${START_SERVICES[@]}"
 # conf.d 是目录 bind mount，其内容更新不会触发 compose 重建容器：
 # 显式强制重建 nginx，确保加载的是本轮刚同步的配置而非残留旧配置。
 # 没有业务容器时用 --no-deps，避免 compose 把 cict 一起拉起来。
 if profile_enabled app && [[ "$HAVE_BACKEND" -eq 1 ]]; then
-  docker compose up -d --force-recreate nginx
+  docker compose up -d "${up_opts[@]}" --force-recreate nginx
 elif profile_enabled app; then
-  docker compose up -d --no-deps --force-recreate nginx
+  docker compose up -d "${up_opts[@]}" --no-deps --force-recreate nginx
 fi
 
 EXPECT_CONTAINERS=()
@@ -1022,7 +1039,11 @@ RUSTFS_PORT_V="$(env_val RUSTFS_PORT)"; RUSTFS_PORT_V="${RUSTFS_PORT_V:-9000}"
       echo "Nginx         : http://${SERVER_IP:-<服务器IP>}:${NGINX_PORT}"
     fi
     echo "下一步补应用包（会保留本次 .env、示例页以外的已有前端，以及数据卷）:"
-    echo "  sudo ./install.sh --online --app-jar <jar> --frontend <zip或目录> --tag <唯一版本号>"
+    if [[ "$ENV_ONLY" -eq 1 ]]; then
+      echo "  sudo ./install.sh --app-jar <jar> --frontend <zip或目录> --tag <唯一版本号>"
+    else
+      echo "  sudo ./install.sh --online --app-jar <jar> --frontend <zip或目录> --tag <唯一版本号>"
+    fi
   fi
   echo "运维控制台    : http://127.0.0.1:8788/?token=${CONSOLE_TOKEN}"
   echo "                 （远程先建隧道: ssh -L 8788:127.0.0.1:8788 <用户>@${SERVER_IP:-<服务器IP>}）"

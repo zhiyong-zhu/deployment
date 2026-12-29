@@ -40,6 +40,9 @@ sudo ./dist/cict-installer.run --online --app-jar <jar> --frontend <zip> --tag <
 
 ```bash
 cd deploy/bundle
+# 先装基础环境，包含六个基础镜像
+./build-bundle.sh --env-only --tag env-ubuntu-24.04-amd64
+# 或同时打包前后端
 ./build-bundle.sh --app-jar <jar> --frontend <zip或目录> --tag <唯一版本号>
 ```
 
